@@ -1,0 +1,14 @@
+modules = ["nodejs-20", "postgresql-16"]
+run = "npm run start"
+
+[nix]
+channel = "stable-24_05"
+
+[deployment]
+build = ["npm", "run", "build"]
+run = ["npm", "run", "start"]
+deploymentTarget = "autoscale"
+
+[[ports]]
+localPort = 5000
+externalPort = 80

@@ -26,16 +26,32 @@ export async function getDb(): Promise<AppDatabase> {
   const databaseUrl = process.env.DATABASE_URL?.trim();
 
   if (databaseUrl) {
-    const pool = new Pool({
+    const useSsl =
+      !databaseUrl.includes("sslmode=disable") &&
+      (databaseUrl.includes("sslmode=require") ||
+        process.env.NODE_ENV === "production");
+
+    let pool = new Pool({
       connectionString: databaseUrl,
-      ssl:
-        databaseUrl.includes("sslmode=require") ||
-        process.env.NODE_ENV === "production"
-          ? { rejectUnauthorized: false }
-          : undefined,
+      ssl: useSsl ? { rejectUnauthorized: false } : undefined,
     });
-    // Test connection
-    await pool.query("SELECT 1");
+
+    try {
+      await pool.query("SELECT 1");
+    } catch (err: any) {
+      if (
+        useSsl &&
+        typeof err?.message === "string" &&
+        err.message.toLowerCase().includes("does not support ssl")
+      ) {
+        await pool.end().catch(() => {});
+        pool = new Pool({ connectionString: databaseUrl, ssl: undefined });
+        await pool.query("SELECT 1");
+      } else {
+        throw err;
+      }
+    }
+
     dbMode = "postgres";
     rawExecutor = {
       query: (sql: string) => pool.query(sql),

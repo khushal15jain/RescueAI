@@ -1,10 +1,11 @@
-import fs from "node:fs";
+import { z } from "zod";
 import type {
   EmergencyCategory,
   PriorityLevel,
   ClassificationMethod,
 } from "@shared/constants";
 import { EMERGENCY_CATEGORIES, PRIORITY_LEVELS } from "@shared/constants";
+import { validateAndInspectUploadedImage } from "../middleware/upload";
 
 export interface ClassificationResult {
   category: EmergencyCategory;
@@ -17,22 +18,58 @@ export interface ClassificationResult {
   modelLabel: string;
 }
 
+export interface StructuredDisasterVisionAnalysis {
+  disaster_type: string;
+  description: string;
+  hazards: string[];
+  visible_damage: string[];
+  water_level_estimate: string;
+  road_accessibility: string;
+  people_visible: string;
+  possible_rescue_requirements: string[];
+  recommended_precautions: string[];
+  severity: "Critical" | "High" | "Medium" | "Low" | "Unknown";
+  confidence: number | null;
+  uncertainties: string[];
+  human_review_required: true;
+}
+
 export interface VisionAnalysisResult {
-  status: "analyzed" | "unavailable" | "demo";
+  success: boolean;
+  status: "analyzed" | "unconfigured";
   classificationMethod: ClassificationMethod;
+  provider: string;
+  model: string;
   modelLabel: string;
-  labels: Array<{
-    feature: string;
-    detected: boolean;
-    confidence?: number;
-    notes: string;
-  }>;
+  analysis: StructuredDisasterVisionAnalysis | null;
   summary: string;
   fileMetadata: {
     mimeType: string;
     sizeBytes: number;
     dimensions?: string;
   };
+  analyzedAt: string;
+}
+
+export class VisionProviderError extends Error {
+  statusCode: number;
+  errorCode: string;
+  provider: string;
+  model: string;
+
+  constructor(params: {
+    statusCode: number;
+    errorCode: string;
+    message: string;
+    provider: string;
+    model: string;
+  }) {
+    super(params.message);
+    this.statusCode = params.statusCode;
+    this.errorCode = params.errorCode;
+    this.provider = params.provider;
+    this.model = params.model;
+  }
 }
 
 export interface AssistantChatResult {
@@ -52,15 +89,30 @@ export interface AssistantChatResult {
 export function getAiConfigStatus() {
   const hasOpenAi = Boolean(process.env.OPENAI_API_KEY?.trim());
   const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const visionModel = hasOpenAi
+    ? process.env.OPENAI_VISION_MODEL?.trim() ||
+      process.env.OPENAI_MODEL?.trim() ||
+      "gpt-4o-mini"
+    : hasGemini
+      ? process.env.GEMINI_VISION_MODEL?.trim() ||
+        process.env.GEMINI_MODEL?.trim() ||
+        "gemini-2.0-flash"
+      : "None";
+
   return {
     llmConfigured: hasOpenAi || hasGemini,
     visionConfigured: hasOpenAi || hasGemini,
-    provider: hasOpenAi ? "OpenAI" : hasGemini ? "Google Gemini" : "Rule-Based Fallback",
+    provider: hasOpenAi
+      ? "OpenAI"
+      : hasGemini
+        ? "Google Gemini"
+        : "Rule-Based Fallback",
     model: hasOpenAi
       ? process.env.OPENAI_MODEL || "gpt-4o-mini"
       : hasGemini
         ? process.env.GEMINI_MODEL || "gemini-2.0-flash"
         : "Deterministic NLP / Bilingual Rule Engine",
+    visionModel,
   };
 }
 
@@ -506,160 +558,450 @@ Analyze the emergency report and respond ONLY with a JSON object having keys:
   return ruleBasedClassify(description, hintCategory);
 }
 
-function readImageDimensions(buffer: Buffer, mimeType: string): string | undefined {
-  try {
-    if (mimeType === "image/png" && buffer.length >= 24) {
-      const w = buffer.readUInt32BE(16);
-      const h = buffer.readUInt32BE(20);
-      if (w > 0 && h > 0 && w < 30000 && h < 30000) return `${w}x${h}px`;
-    }
-    if (mimeType === "image/jpeg") {
-      let i = 2;
-      while (i < buffer.length - 9) {
-        if (buffer[i] === 0xff) {
-          const marker = buffer[i + 1];
-          if (marker >= 0xc0 && marker <= 0xc3) {
-            const h = buffer.readUInt16BE(i + 5);
-            const w = buffer.readUInt16BE(i + 7);
-            return `${w}x${h}px`;
-          }
-          const len = buffer.readUInt16BE(i + 2);
-          if (len < 2) break;
-          i += 2 + len;
-        } else {
-          i++;
-        }
-      }
-    }
-  } catch {
-    return undefined;
+const NON_VISION_MODELS = [
+  "gpt-3.5",
+  "text-davinci",
+  "davinci",
+  "curie",
+  "babbage",
+  "ada",
+  "o1-mini",
+  "o3-mini",
+  "text-embedding",
+  "embedding",
+];
+
+function assertVisionCapableModel(provider: "OpenAI" | "Google Gemini", model: string) {
+  const lower = model.toLowerCase();
+  const isKnownTextOnly = NON_VISION_MODELS.some((m) => lower.includes(m));
+  const isLegacyGeminiTextOnly =
+    provider === "Google Gemini" &&
+    lower === "gemini-1.0-pro";
+  if (isKnownTextOnly || isLegacyGeminiTextOnly) {
+    throw new VisionProviderError({
+      statusCode: 400,
+      errorCode: "MODEL_NOT_VISION_CAPABLE",
+      provider,
+      model,
+      message: `Selected model "${model}" does not support image inputs. Configure a vision-capable model such as gpt-4o-mini or gemini-2.0-flash.`,
+    });
   }
-  return undefined;
+}
+
+const structuredVisionSchema = z.object({
+  disaster_type: z.string().trim().min(1).default("Uncertain"),
+  description: z.string().trim().min(1),
+  hazards: z.array(z.string()).default([]),
+  visible_damage: z.array(z.string()).default([]),
+  water_level_estimate: z.string().trim().default("Unknown"),
+  road_accessibility: z.string().trim().default("Unknown"),
+  people_visible: z.string().trim().default("Unknown"),
+  possible_rescue_requirements: z.array(z.string()).default([]),
+  recommended_precautions: z.array(z.string()).default([]),
+  severity: z
+    .enum(["Critical", "High", "Medium", "Low", "Unknown"])
+    .default("Unknown"),
+  confidence: z.number().min(0).max(1).nullable().optional(),
+  uncertainties: z.array(z.string()).default([]),
+  human_review_required: z.boolean().optional(),
+});
+
+async function callOpenAiVision(params: {
+  model: string;
+  mimeType: string;
+  base64: string;
+  prompt: string;
+}): Promise<unknown> {
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  const baseUrl = (
+    process.env.OPENAI_BASE_URL?.trim() || "https://api.openai.com/v1"
+  ).replace(/\/$/, "");
+  const timeoutMs = Number(process.env.VISION_TIMEOUT_MS) || 25000;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: params.model,
+        response_format: { type: "json_object" },
+        temperature: 0.1,
+        max_tokens: 900,
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are a cautious disaster-scene computer vision assistant for RescueGrid AI. Report only what is directly visible in the photograph.",
+          },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: params.prompt },
+              {
+                type: "image_url",
+                image_url: {
+                  url: `data:${params.mimeType};base64,${params.base64}`,
+                },
+              },
+            ],
+          },
+        ],
+      }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      const lowerErr = errBody.toLowerCase();
+      if (res.status === 401 || res.status === 403) {
+        throw new VisionProviderError({
+          statusCode: 502,
+          errorCode: "INVALID_API_KEY",
+          provider: "OpenAI",
+          model: params.model,
+          message: "Vision AI authentication failed (invalid or unauthorized API key).",
+        });
+      }
+      if (res.status === 404) {
+        throw new VisionProviderError({
+          statusCode: 502,
+          errorCode: "MODEL_NOT_FOUND",
+          provider: "OpenAI",
+          model: params.model,
+          message: `Configured OpenAI vision model "${params.model}" was not found.`,
+        });
+      }
+      if (
+        res.status === 400 &&
+        (lowerErr.includes("image") ||
+          lowerErr.includes("vision") ||
+          lowerErr.includes("multimodal"))
+      ) {
+        throw new VisionProviderError({
+          statusCode: 400,
+          errorCode: "MODEL_NOT_VISION_CAPABLE",
+          provider: "OpenAI",
+          model: params.model,
+          message: `Model "${params.model}" rejected image input. Use a vision-capable model such as gpt-4o-mini.`,
+        });
+      }
+      if (res.status === 429) {
+        throw new VisionProviderError({
+          statusCode: 429,
+          errorCode: "PROVIDER_RATE_LIMIT",
+          provider: "OpenAI",
+          model: params.model,
+          message: "OpenAI Vision rate limit exceeded. Please wait and retry.",
+        });
+      }
+      throw new VisionProviderError({
+        statusCode: 502,
+        errorCode: "PROVIDER_ERROR",
+        provider: "OpenAI",
+        model: params.model,
+        message: `OpenAI Vision provider returned HTTP ${res.status}.`,
+      });
+    }
+
+    const data = (await res.json()) as any;
+    const rawContent = data?.choices?.[0]?.message?.content;
+    if (typeof rawContent !== "string" || !rawContent.trim()) {
+      throw new VisionProviderError({
+        statusCode: 502,
+        errorCode: "MALFORMED_AI_RESPONSE",
+        provider: "OpenAI",
+        model: params.model,
+        message: "OpenAI Vision returned an empty response.",
+      });
+    }
+
+    try {
+      return JSON.parse(rawContent);
+    } catch {
+      throw new VisionProviderError({
+        statusCode: 502,
+        errorCode: "MALFORMED_AI_RESPONSE",
+        provider: "OpenAI",
+        model: params.model,
+        message: "OpenAI Vision returned malformed JSON that could not be parsed.",
+      });
+    }
+  } catch (err: any) {
+    if (err instanceof VisionProviderError) throw err;
+    if (err?.name === "AbortError") {
+      throw new VisionProviderError({
+        statusCode: 504,
+        errorCode: "PROVIDER_TIMEOUT",
+        provider: "OpenAI",
+        model: params.model,
+        message: "OpenAI Vision request timed out. Please retry.",
+      });
+    }
+    throw new VisionProviderError({
+      statusCode: 502,
+      errorCode: "NETWORK_UNAVAILABLE",
+      provider: "OpenAI",
+      model: params.model,
+      message: "Could not reach OpenAI Vision service.",
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callGeminiVision(params: {
+  model: string;
+  mimeType: string;
+  base64: string;
+  prompt: string;
+}): Promise<unknown> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || "";
+  const baseUrl = (
+    process.env.GEMINI_BASE_URL?.trim() ||
+    "https://generativelanguage.googleapis.com"
+  ).replace(/\/$/, "");
+  const timeoutMs = Number(process.env.VISION_TIMEOUT_MS) || 25000;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(
+      `${baseUrl}/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: params.prompt },
+                { inlineData: { mimeType: params.mimeType, data: params.base64 } },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: "application/json",
+          },
+        }),
+        signal: controller.signal,
+      }
+    );
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      const lowerErr = errBody.toLowerCase();
+      if (res.status === 401 || res.status === 403 || lowerErr.includes("api key")) {
+        throw new VisionProviderError({
+          statusCode: 502,
+          errorCode: "INVALID_API_KEY",
+          provider: "Google Gemini",
+          model: params.model,
+          message: "Gemini Vision authentication failed (invalid or unauthorized API key).",
+        });
+      }
+      if (res.status === 404) {
+        throw new VisionProviderError({
+          statusCode: 502,
+          errorCode: "MODEL_NOT_FOUND",
+          provider: "Google Gemini",
+          model: params.model,
+          message: `Configured Gemini vision model "${params.model}" was not found.`,
+        });
+      }
+      if (res.status === 429) {
+        throw new VisionProviderError({
+          statusCode: 429,
+          errorCode: "PROVIDER_RATE_LIMIT",
+          provider: "Google Gemini",
+          model: params.model,
+          message: "Gemini Vision rate limit exceeded. Please wait and retry.",
+        });
+      }
+      throw new VisionProviderError({
+        statusCode: 502,
+        errorCode: "PROVIDER_ERROR",
+        provider: "Google Gemini",
+        model: params.model,
+        message: `Gemini Vision provider returned HTTP ${res.status}.`,
+      });
+    }
+
+    const data = (await res.json()) as any;
+    const rawContent = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (typeof rawContent !== "string" || !rawContent.trim()) {
+      throw new VisionProviderError({
+        statusCode: 502,
+        errorCode: "MALFORMED_AI_RESPONSE",
+        provider: "Google Gemini",
+        model: params.model,
+        message: "Gemini Vision returned an empty response.",
+      });
+    }
+
+    try {
+      return JSON.parse(rawContent);
+    } catch {
+      throw new VisionProviderError({
+        statusCode: 502,
+        errorCode: "MALFORMED_AI_RESPONSE",
+        provider: "Google Gemini",
+        model: params.model,
+        message: "Gemini Vision returned malformed JSON that could not be parsed.",
+      });
+    }
+  } catch (err: any) {
+    if (err instanceof VisionProviderError) throw err;
+    if (err?.name === "AbortError") {
+      throw new VisionProviderError({
+        statusCode: 504,
+        errorCode: "PROVIDER_TIMEOUT",
+        provider: "Google Gemini",
+        model: params.model,
+        message: "Gemini Vision request timed out. Please retry.",
+      });
+    }
+    throw new VisionProviderError({
+      statusCode: 502,
+      errorCode: "NETWORK_UNAVAILABLE",
+      provider: "Google Gemini",
+      model: params.model,
+      message: "Could not reach Gemini Vision service.",
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function analyzeDisasterImage(params: {
   filePath: string;
   mimeType: string;
   sizeBytes: number;
-  demoMode?: boolean;
 }): Promise<VisionAnalysisResult> {
-  const buffer = fs.readFileSync(params.filePath);
-  const dimensions = readImageDimensions(buffer, params.mimeType);
+  const { buffer, detectedMime, dimensions } = validateAndInspectUploadedImage(
+    params.filePath
+  );
   const fileMetadata = {
-    mimeType: params.mimeType,
-    sizeBytes: params.sizeBytes,
+    mimeType: detectedMime,
+    sizeBytes: buffer.length,
     dimensions,
   };
 
   const hasOpenAi = Boolean(process.env.OPENAI_API_KEY?.trim());
   const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
 
-  const visionPrompt = `Analyze this disaster photograph strictly for these 5 visible features:
-1. Floodwater
-2. Waterlogged roads
-3. Damaged infrastructure
-4. Debris
-5. Visible structural damage
-
-Respond ONLY with JSON:
-{
-  "labels": [
-    {"feature": "Floodwater", "detected": boolean, "confidence": number between 0 and 1, "notes": "short factual note"}
-  ],
-  "summary": "2-sentence factual summary of what is visible. Do not guess hidden damage or invent details."
-}`;
-
-  if (hasOpenAi || hasGemini) {
-    try {
-      const base64 = buffer.toString("base64");
-      let llmOut: { parsed: any; model: string } | null = null;
-      let provider = "";
-
-      if (hasOpenAi) {
-        llmOut = await callOpenAiJson(
-          "You are a factual disaster damage visual inspection assistant.",
-          [
-            { type: "text", text: visionPrompt },
-            {
-              type: "image_url",
-              image_url: { url: `data:${params.mimeType};base64,${base64}` },
-            },
-          ]
-        );
-        provider = "OpenAI Vision";
-      } else if (hasGemini) {
-        llmOut = await callGeminiJson([
-          { text: visionPrompt },
-          { inlineData: { mimeType: params.mimeType, data: base64 } },
-        ]);
-        provider = "Gemini Vision";
-      }
-
-      if (llmOut?.parsed && Array.isArray(llmOut.parsed.labels)) {
-        return {
-          status: "analyzed",
-          classificationMethod: "vision_llm",
-          modelLabel: `${provider} (${llmOut.model})`,
-          labels: llmOut.parsed.labels,
-          summary:
-            llmOut.parsed.summary ||
-            "Image analyzed by configured multimodal vision model.",
-          fileMetadata,
-        };
-      }
-    } catch (err) {
-      console.warn("[AI Vision] External Vision API failed:", err);
-    }
-  }
-
-  // Explicitly distinguish Demonstration output vs Unavailable state
-  if (params.demoMode) {
+  if (!hasOpenAi && !hasGemini) {
     return {
-      status: "demo",
-      classificationMethod: "vision_demo",
-      modelLabel:
-        "DEMO SIMULATION ONLY (External Vision API Key Not Configured)",
-      labels: [
-        {
-          feature: "Floodwater",
-          detected: true,
-          notes: "[DEMO RESULT] Sample floodwater indicator for hackathon demonstration.",
-        },
-        {
-          feature: "Waterlogged roads",
-          detected: true,
-          notes: "[DEMO RESULT] Sample road inundation indicator.",
-        },
-        {
-          feature: "Damaged infrastructure",
-          detected: false,
-          notes: "[DEMO RESULT] Not flagged in sample preset.",
-        },
-        {
-          feature: "Debris",
-          detected: true,
-          notes: "[DEMO RESULT] Sample surface debris indicator.",
-        },
-        {
-          feature: "Visible structural damage",
-          detected: false,
-          notes: "[DEMO RESULT] Not flagged in sample preset.",
-        },
-      ],
+      success: false,
+      status: "unconfigured",
+      classificationMethod: "vision_unavailable",
+      provider: "None",
+      model: "None",
+      modelLabel: "Vision AI Not Configured",
+      analysis: null,
       summary:
-        "DEMONSTRATION OUTPUT ONLY: No external Vision API key is configured on this server. Configure OPENAI_API_KEY or GEMINI_API_KEY in .env to run real computer vision inference on uploaded disaster photos.",
+        "AI image analysis is not configured. Please configure a vision AI provider.",
       fileMetadata,
+      analyzedAt: new Date().toISOString(),
     };
   }
 
+  const provider: "OpenAI" | "Google Gemini" = hasOpenAi
+    ? "OpenAI"
+    : "Google Gemini";
+  const model =
+    provider === "OpenAI"
+      ? process.env.OPENAI_VISION_MODEL?.trim() ||
+        process.env.OPENAI_MODEL?.trim() ||
+        "gpt-4o-mini"
+      : process.env.GEMINI_VISION_MODEL?.trim() ||
+        process.env.GEMINI_MODEL?.trim() ||
+        "gemini-2.0-flash";
+
+  assertVisionCapableModel(provider, model);
+
+  const visionPrompt = `Inspect this uploaded disaster-related photograph and respond ONLY with a JSON object matching this schema:
+{
+  "disaster_type": "Flood | Waterlogging | Infrastructure Damage | Debris / Road Blockage | Fire / Smoke | Landslide / Collapse | Medical / Rescue Needed | Uncertain | None Detected",
+  "description": "Concise factual description of what is directly visible in the photograph.",
+  "hazards": ["list of visible hazards"],
+  "visible_damage": ["list of visible damage items"],
+  "water_level_estimate": "Qualitative observation only (e.g. 'Standing water visible on street', or 'Unknown' if not determinable)",
+  "road_accessibility": "Blocked | Partially Blocked | Passable | Unknown",
+  "people_visible": "Describe only clearly visible people, or 'None visible' / 'Unknown'",
+  "possible_rescue_requirements": ["preliminary support possibilities, e.g. Boat access, Debris clearing"],
+  "recommended_precautions": ["safety precautions for responders/citizens"],
+  "severity": "Critical | High | Medium | Low | Unknown",
+  "confidence": number between 0 and 1 (or null if uncertain),
+  "uncertainties": ["explicitly list what cannot be verified from this image alone"],
+  "human_review_required": true
+}
+
+STRICT SAFETY RULES:
+- Analyze ONLY what is actually visible.
+- Do NOT invent people, casualties, injuries, or missing persons.
+- Do NOT claim an exact water depth (like '4.5 feet') from an ordinary photograph.
+- Do NOT claim a building is structurally safe based on an image.
+- Use "Unknown" when information cannot be determined.
+- Severity is a preliminary visual assessment only. Always set "human_review_required": true.`;
+
+  const base64 = buffer.toString("base64");
+  const rawJson =
+    provider === "OpenAI"
+      ? await callOpenAiVision({
+          model,
+          mimeType: detectedMime,
+          base64,
+          prompt: visionPrompt,
+        })
+      : await callGeminiVision({
+          model,
+          mimeType: detectedMime,
+          base64,
+          prompt: visionPrompt,
+        });
+
+  const validated = structuredVisionSchema.safeParse(rawJson);
+  if (!validated.success) {
+    console.warn(
+      `[AI Vision] Malformed structured response from ${provider} (${model}):`,
+      validated.error.issues[0]?.message
+    );
+    throw new VisionProviderError({
+      statusCode: 502,
+      errorCode: "MALFORMED_AI_RESPONSE",
+      provider,
+      model,
+      message:
+        "Vision AI response did not match the required structured disaster analysis schema.",
+    });
+  }
+
+  const structured: StructuredDisasterVisionAnalysis = {
+    ...validated.data,
+    confidence:
+      typeof validated.data.confidence === "number"
+        ? Math.round(validated.data.confidence * 100) / 100
+        : null,
+    human_review_required: true,
+  };
+
   return {
-    status: "unavailable",
-    classificationMethod: "vision_unavailable",
-    modelLabel: "External Vision AI Not Configured",
-    labels: [],
-    summary:
-      "Real computer vision damage detection requires an external Vision AI key (OPENAI_API_KEY or GEMINI_API_KEY). Your image was securely uploaded and verified, and you may optionally preview a clearly labeled demonstration output.",
+    success: true,
+    status: "analyzed",
+    classificationMethod: "vision_llm",
+    provider,
+    model,
+    modelLabel: `${provider} (${model})`,
+    analysis: structured,
+    summary: structured.description,
     fileMetadata,
+    analyzedAt: new Date().toISOString(),
   };
 }
 

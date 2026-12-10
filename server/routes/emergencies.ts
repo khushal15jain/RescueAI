@@ -26,8 +26,17 @@ import {
   type EmergencyStatus,
 } from "@shared/constants";
 import { requireAuth, requireRole, optionalAuth } from "../middleware/auth";
-import { imageUpload } from "../middleware/upload";
-import { classifyEmergencyText } from "../services/aiService";
+import {
+  imageUpload,
+  ImageValidationError,
+  validateAndInspectUploadedImage,
+} from "../middleware/upload";
+import {
+  analyzeDisasterImage,
+  classifyEmergencyText,
+  getAiConfigStatus,
+  VisionProviderError,
+} from "../services/aiService";
 import { haversineDistanceKm } from "../utils/geo";
 import { broadcastEvent } from "../services/realtime";
 import {
@@ -130,6 +139,18 @@ router.post(
         }
       }
 
+      // Validate actual image content if an image was uploaded
+      if (req.file) {
+        try {
+          validateAndInspectUploadedImage(req.file.path);
+        } catch (imgErr) {
+          if (imgErr instanceof ImageValidationError) {
+            return res.status(imgErr.statusCode).json({ error: imgErr.message });
+          }
+          throw imgErr;
+        }
+      }
+
       // Run AI / Rule-Based Classification on description
       const aiResult = await classifyEmergencyText(data.description, data.category);
 
@@ -178,7 +199,9 @@ router.post(
           .insert(aiAnalysis)
           .values({
             emergencyId: created.id,
+            userId: req.user!.id,
             analysisType: "text_classification",
+            analysisStatus: "completed",
             category: aiResult.category,
             priority: aiResult.priority,
             affectedPeople: aiResult.affectedPeople ?? finalAffected,
@@ -225,6 +248,68 @@ router.post(
         return { created, analysisRecord };
       });
 
+      // Run Vision AI analysis for SOS photo when a vision provider is configured
+      let visionRecord: any = null;
+      if (req.file && imageUrl && getAiConfigStatus().visionConfigured) {
+        try {
+          const visionRes = await analyzeDisasterImage({
+            filePath: req.file.path,
+            mimeType: req.file.mimetype,
+            sizeBytes: req.file.size,
+          });
+          if (visionRes.status === "analyzed" && visionRes.analysis) {
+            const st = visionRes.analysis;
+            const [savedVision] = await db
+              .insert(aiAnalysis)
+              .values({
+                emergencyId: txOut.created.id,
+                userId: req.user!.id,
+                analysisType: "vision_damage",
+                analysisStatus: "completed",
+                category: st.disaster_type,
+                priority: st.severity,
+                affectedPeople: null,
+                medicalRequired: st.possible_rescue_requirements.some((r) =>
+                  r.toLowerCase().includes("medical")
+                ),
+                keywords: JSON.stringify(
+                  [...st.hazards, ...st.visible_damage].slice(0, 10)
+                ),
+                explanation: st.description,
+                classificationMethod: "vision_llm",
+                providerUsed: visionRes.provider,
+                modelUsed: visionRes.model,
+                structuredResult: JSON.stringify(st),
+                imageUrl,
+                reviewedByAdmin: false,
+              })
+              .returning();
+            visionRecord = { ...savedVision, structuredResult: st };
+          }
+        } catch (vErr: any) {
+          const errMsg =
+            vErr instanceof VisionProviderError
+              ? `${vErr.errorCode}: ${vErr.message}`
+              : "Vision analysis failed during SOS submission.";
+          await db.insert(aiAnalysis).values({
+            emergencyId: txOut.created.id,
+            userId: req.user!.id,
+            analysisType: "vision_damage",
+            analysisStatus: "failed",
+            category: "Uncertain",
+            priority: "Unknown",
+            affectedPeople: null,
+            medicalRequired: false,
+            keywords: "[]",
+            explanation: errMsg,
+            classificationMethod: "vision_llm",
+            errorDetails: errMsg,
+            imageUrl,
+            reviewedByAdmin: false,
+          });
+        }
+      }
+
       broadcastEvent("emergency:created", {
         emergency: sanitizeEmergencyForPublic(txOut.created),
         aiAnalysis: txOut.analysisRecord,
@@ -237,6 +322,7 @@ router.post(
           keywords: aiResult.keywords,
           modelLabel: aiResult.modelLabel,
         },
+        visionAnalysis: visionRecord,
         disclaimer:
           "Request saved to RescueGrid AI coordination database. RescueGrid AI does not transmit alerts directly to official emergency services.",
       });
@@ -519,9 +605,23 @@ router.get("/:id", optionalAuth, async (req, res) => {
       };
     });
 
+    const parsedAnalyses = analyses.map((a) => ({
+      ...a,
+      structuredResult: (() => {
+        try {
+          return a.structuredResult ? JSON.parse(a.structuredResult) : null;
+        } catch {
+          return null;
+        }
+      })(),
+    }));
+
     return res.json({
       emergency: safeEmergency,
-      aiAnalyses: analyses,
+      aiAnalyses: parsedAnalyses,
+      visionAnalyses: parsedAnalyses.filter(
+        (a) => a.analysisType === "vision_damage"
+      ),
       assignments: enrichedAssignments,
       rescueUpdates: enrichedUpdates,
       statusHistory: statusHist,

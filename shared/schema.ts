@@ -264,9 +264,13 @@ export const aiAnalysis = pgTable(
       () => emergencyRequests.id,
       { onDelete: "cascade" }
     ),
+    userId: integer("user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
     analysisType: text("analysis_type")
       .notNull()
       .default("text_classification"),
+    analysisStatus: text("analysis_status").notNull().default("completed"),
     category: text("category").notNull(),
     priority: text("priority").notNull(),
     affectedPeople: integer("affected_people"),
@@ -274,12 +278,27 @@ export const aiAnalysis = pgTable(
     keywords: text("keywords").notNull().default("[]"),
     explanation: text("explanation").notNull(),
     classificationMethod: text("classification_method").notNull(),
+    providerUsed: text("provider_used"),
+    modelUsed: text("model_used"),
+    errorDetails: text("error_details"),
+    structuredResult: text("structured_result"),
     imageUrl: text("image_url"),
     visionLabels: text("vision_labels"),
     reviewedByAdmin: boolean("reviewed_by_admin").notNull().default(false),
+    humanVerifiedBy: integer("human_verified_by").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    humanVerifiedAt: timestamp("human_verified_at"),
+    humanCorrectedCategory: text("human_corrected_category"),
+    humanCorrectedSeverity: text("human_corrected_severity"),
+    humanCorrectionNotes: text("human_correction_notes"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
-  (table) => [index("ai_analysis_emergency_idx").on(table.emergencyId)]
+  (table) => [
+    index("ai_analysis_emergency_idx").on(table.emergencyId),
+    index("ai_analysis_user_idx").on(table.userId),
+    index("ai_analysis_image_idx").on(table.imageUrl),
+  ]
 );
 
 export const notifications = pgTable(

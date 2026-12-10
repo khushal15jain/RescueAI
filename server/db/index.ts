@@ -291,6 +291,20 @@ async function ensureSchema() {
     ALTER TABLE notifications ADD COLUMN IF NOT EXISTS dedupe_key TEXT;
     CREATE INDEX IF NOT EXISTS notifications_dedupe_idx ON notifications (dedupe_key);
 
+    ALTER TABLE ai_analysis ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
+    ALTER TABLE ai_analysis ADD COLUMN IF NOT EXISTS analysis_status TEXT NOT NULL DEFAULT 'completed';
+    ALTER TABLE ai_analysis ADD COLUMN IF NOT EXISTS provider_used TEXT;
+    ALTER TABLE ai_analysis ADD COLUMN IF NOT EXISTS model_used TEXT;
+    ALTER TABLE ai_analysis ADD COLUMN IF NOT EXISTS error_details TEXT;
+    ALTER TABLE ai_analysis ADD COLUMN IF NOT EXISTS structured_result TEXT;
+    ALTER TABLE ai_analysis ADD COLUMN IF NOT EXISTS human_verified_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
+    ALTER TABLE ai_analysis ADD COLUMN IF NOT EXISTS human_verified_at TIMESTAMP;
+    ALTER TABLE ai_analysis ADD COLUMN IF NOT EXISTS human_corrected_category TEXT;
+    ALTER TABLE ai_analysis ADD COLUMN IF NOT EXISTS human_corrected_severity TEXT;
+    ALTER TABLE ai_analysis ADD COLUMN IF NOT EXISTS human_correction_notes TEXT;
+    CREATE INDEX IF NOT EXISTS ai_analysis_user_idx ON ai_analysis (user_id);
+    CREATE INDEX IF NOT EXISTS ai_analysis_image_idx ON ai_analysis (image_url);
+
     -- Safe non-destructive normalization of legacy statuses if present
     UPDATE emergency_requests SET status = 'REPORTED' WHERE status = 'Submitted';
     UPDATE emergency_requests SET status = 'UNDER_REVIEW' WHERE status = 'Under Review';

@@ -64,8 +64,100 @@ async function startServer() {
   app.use(express.json({ limit: "2mb" }));
   app.use(express.urlencoded({ extended: true }));
 
-  // Uploaded disaster photos
-  app.use("/uploads", express.static(UPLOAD_DIR));
+  // Authorized access to uploaded disaster photos
+  app.get("/uploads/:filename", async (req, res) => {
+    const { requireAuth } = await import("./middleware/auth");
+    return requireAuth(req, res, async () => {
+      try {
+        const fs = await import("node:fs");
+        const { and, eq } = await import("drizzle-orm");
+        const {
+          aiAnalysis,
+          emergencyRequests,
+          assignments,
+          rescueTeams,
+          volunteers,
+        } = await import("@shared/schema");
+
+        const safeName = path.basename(req.params.filename || "");
+        if (!safeName || safeName === "." || safeName === "..") {
+          return res.status(400).json({ error: "Invalid filename." });
+        }
+
+        const filePath = path.join(UPLOAD_DIR, safeName);
+        if (!fs.existsSync(filePath)) {
+          return res.status(404).json({ error: "Image not found." });
+        }
+
+        const imageUrl = `/uploads/${safeName}`;
+        if (req.user!.role === "admin") {
+          return res.sendFile(filePath);
+        }
+
+        const db = await getDb();
+        const [visionRec] = await db
+          .select({ userId: aiAnalysis.userId, emergencyId: aiAnalysis.emergencyId })
+          .from(aiAnalysis)
+          .where(eq(aiAnalysis.imageUrl, imageUrl));
+
+        if (visionRec?.userId === req.user!.id) {
+          return res.sendFile(filePath);
+        }
+
+        const [emg] = await db
+          .select({ id: emergencyRequests.id, userId: emergencyRequests.userId })
+          .from(emergencyRequests)
+          .where(eq(emergencyRequests.imageUrl, imageUrl));
+
+        if (emg) {
+          if (emg.userId === req.user!.id) {
+            return res.sendFile(filePath);
+          }
+          if (req.user!.role === "rescue_team") {
+            const [team] = await db
+              .select({ id: rescueTeams.id })
+              .from(rescueTeams)
+              .where(eq(rescueTeams.userId, req.user!.id));
+            if (team) {
+              const asgs = await db
+                .select({ id: assignments.id })
+                .from(assignments)
+                .where(
+                  and(
+                    eq(assignments.emergencyId, emg.id),
+                    eq(assignments.teamId, team.id)
+                  )
+                );
+              if (asgs.length > 0) return res.sendFile(filePath);
+            }
+          }
+          if (req.user!.role === "volunteer") {
+            const [vol] = await db
+              .select({ id: volunteers.id })
+              .from(volunteers)
+              .where(eq(volunteers.userId, req.user!.id));
+            if (vol) {
+              const asgs = await db
+                .select({ id: assignments.id })
+                .from(assignments)
+                .where(
+                  and(
+                    eq(assignments.emergencyId, emg.id),
+                    eq(assignments.volunteerId, vol.id)
+                  )
+                );
+              if (asgs.length > 0) return res.sendFile(filePath);
+            }
+          }
+        }
+
+        return res.status(403).json({ error: "Forbidden: not authorized to access this image." });
+      } catch (err) {
+        console.error("[UPLOAD ACCESS ERROR]", err);
+        return res.status(500).json({ error: "Failed to serve image." });
+      }
+    });
+  });
 
   // Health & API Docs
   app.get("/api/health", (_req, res) => {

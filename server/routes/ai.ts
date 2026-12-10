@@ -2,6 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 import rateLimit from "express-rate-limit";
 import { desc, eq } from "drizzle-orm";
+import multer from "multer";
 import { getDb } from "../db";
 import { aiAnalysis } from "@shared/schema";
 import {
@@ -9,9 +10,10 @@ import {
   analyzeDisasterImage,
   chatWithAssistant,
   getAiConfigStatus,
+  VisionProviderError,
 } from "../services/aiService";
-import { requireAuth, optionalAuth } from "../middleware/auth";
-import { imageUpload } from "../middleware/upload";
+import { requireAuth, requireRole, optionalAuth } from "../middleware/auth";
+import { imageUpload, ImageValidationError } from "../middleware/upload";
 
 const router = Router();
 
@@ -58,92 +60,204 @@ router.post(
   (req, res, next) => {
     imageUpload.single("image")(req, res, (err) => {
       if (err) {
-        return res
-          .status(400)
-          .json({ error: err.message || "Invalid image file." });
+        if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
+          return res.status(413).json({
+            success: false,
+            errorCode: "FILE_TOO_LARGE",
+            error: "Image exceeds the 5 MB maximum upload limit.",
+          });
+        }
+        return res.status(400).json({
+          success: false,
+          errorCode: "INVALID_UPLOAD",
+          error: err.message || "Invalid image upload.",
+        });
       }
       next();
     });
   },
   async (req, res) => {
+    const db = await getDb();
     try {
       if (!req.file) {
-        return res.status(400).json({ error: "Image file is required." });
+        return res.status(400).json({
+          success: false,
+          errorCode: "EMPTY_UPLOAD",
+          error: "Image file is required. Please select a JPG, PNG, or WEBP image.",
+        });
       }
 
-      const demoMode =
-        req.body?.demoMode === "true" || req.body?.demoMode === true;
-
-      const result = await analyzeDisasterImage({
-        filePath: req.file.path,
-        mimeType: req.file.mimetype,
-        sizeBytes: req.file.size,
-        demoMode,
-      });
-
       const imageUrl = `/uploads/${req.file.filename}`;
-      const db = await getDb();
+      const emergencyId = req.body?.emergencyId
+        ? Number(req.body.emergencyId)
+        : null;
 
-      const detectedLabels = result.labels
-        .filter((l) => l.detected)
-        .map((l) => l.feature);
+      let result;
+      try {
+        result = await analyzeDisasterImage({
+          filePath: req.file.path,
+          mimeType: req.file.mimetype,
+          sizeBytes: req.file.size,
+        });
+      } catch (err) {
+        if (err instanceof ImageValidationError) {
+          return res.status(err.statusCode).json({
+            success: false,
+            errorCode: "INVALID_IMAGE_CONTENT",
+            error: err.message,
+          });
+        }
 
+        if (err instanceof VisionProviderError) {
+          console.error(
+            `[AI VISION PROVIDER ERROR] provider=${err.provider} model=${err.model} code=${err.errorCode} status=${err.statusCode}`
+          );
+
+          await db.insert(aiAnalysis).values({
+            emergencyId,
+            userId: req.user!.id,
+            analysisType: "vision_damage",
+            analysisStatus: "failed",
+            category: "Uncertain",
+            priority: "Unknown",
+            affectedPeople: null,
+            medicalRequired: false,
+            keywords: "[]",
+            explanation: err.message,
+            classificationMethod: "vision_llm",
+            providerUsed: err.provider,
+            modelUsed: err.model,
+            errorDetails: `${err.errorCode}: ${err.message}`,
+            imageUrl,
+            reviewedByAdmin: false,
+          });
+
+          return res.status(err.statusCode).json({
+            success: false,
+            errorCode: err.errorCode,
+            error: err.message,
+            provider: err.provider,
+            model: err.model,
+            imageUrl,
+          });
+        }
+
+        throw err;
+      }
+
+      if (result.status === "unconfigured") {
+        const [saved] = await db
+          .insert(aiAnalysis)
+          .values({
+            emergencyId,
+            userId: req.user!.id,
+            analysisType: "vision_damage",
+            analysisStatus: "unconfigured",
+            category: "Uncertain",
+            priority: "Unknown",
+            affectedPeople: null,
+            medicalRequired: false,
+            keywords: "[]",
+            explanation: result.summary,
+            classificationMethod: "vision_unavailable",
+            providerUsed: "None",
+            modelUsed: "None",
+            errorDetails: "VISION_NOT_CONFIGURED",
+            imageUrl,
+            reviewedByAdmin: false,
+          })
+          .returning();
+
+        return res.status(503).json({
+          success: false,
+          status: "unconfigured",
+          errorCode: "VISION_NOT_CONFIGURED",
+          error: result.summary,
+          fileMetadata: result.fileMetadata,
+          imageUrl,
+          recordId: saved.id,
+          analyzedAt: result.analyzedAt,
+        });
+      }
+
+      const structured = result.analysis!;
       const [saved] = await db
         .insert(aiAnalysis)
         .values({
-          emergencyId: req.body?.emergencyId
-            ? Number(req.body.emergencyId)
-            : null,
+          emergencyId,
+          userId: req.user!.id,
           analysisType: "vision_damage",
-          category:
-            detectedLabels.includes("Floodwater") ||
-            detectedLabels.includes("Waterlogged roads")
-              ? "Flood"
-              : detectedLabels.includes("Damaged infrastructure") ||
-                  detectedLabels.includes("Visible structural damage")
-                ? "Infrastructure Damage"
-                : "Other",
-          priority: detectedLabels.length >= 2 ? "High" : "Medium",
+          analysisStatus: "completed",
+          category: structured.disaster_type,
+          priority: structured.severity,
           affectedPeople: null,
-          medicalRequired: false,
-          keywords: JSON.stringify(detectedLabels),
-          explanation: result.summary,
-          classificationMethod: result.classificationMethod,
+          medicalRequired: structured.possible_rescue_requirements.some((r) =>
+            r.toLowerCase().includes("medical")
+          ),
+          keywords: JSON.stringify([
+            ...structured.hazards,
+            ...structured.visible_damage,
+          ].slice(0, 10)),
+          explanation: structured.description,
+          classificationMethod: "vision_llm",
+          providerUsed: result.provider,
+          modelUsed: result.model,
+          structuredResult: JSON.stringify(structured),
           imageUrl,
-          visionLabels: JSON.stringify(result.labels),
           reviewedByAdmin: false,
         })
         .returning();
 
-      return res.json({
-        analysis: result,
+      return res.status(200).json({
+        success: true,
+        status: "analyzed",
+        analysis: structured,
+        provider: result.provider,
+        model: result.model,
+        modelLabel: result.modelLabel,
+        classificationMethod: result.classificationMethod,
+        fileMetadata: result.fileMetadata,
+        analyzedAt: result.analyzedAt,
         imageUrl,
         recordId: saved.id,
       });
     } catch (err) {
       console.error("[AI VISION ERROR]", err);
-      return res.status(500).json({ error: "Image analysis failed." });
+      return res.status(500).json({
+        success: false,
+        errorCode: "VISION_INTERNAL_ERROR",
+        error: "Image analysis failed due to an unexpected server error.",
+      });
     }
   }
 );
 
-router.get("/vision-history", requireAuth, async (_req, res) => {
+router.get("/vision-history", requireAuth, async (req, res) => {
   try {
     const db = await getDb();
-    const rows = await db
-      .select()
-      .from(aiAnalysis)
-      .where(eq(aiAnalysis.analysisType, "vision_damage"))
-      .orderBy(desc(aiAnalysis.createdAt));
+    const isAdmin = req.user!.role === "admin";
+    const rows = isAdmin
+      ? await db
+          .select()
+          .from(aiAnalysis)
+          .where(eq(aiAnalysis.analysisType, "vision_damage"))
+          .orderBy(desc(aiAnalysis.createdAt))
+      : await db
+          .select()
+          .from(aiAnalysis)
+          .where(eq(aiAnalysis.userId, req.user!.id))
+          .orderBy(desc(aiAnalysis.createdAt));
+
+    const visionRows = rows.filter((r) => r.analysisType === "vision_damage");
 
     return res.json({
-      history: rows.slice(0, 20).map((r) => ({
+      history: visionRows.slice(0, 20).map((r) => ({
         ...r,
-        labels: (() => {
+        structuredResult: (() => {
           try {
-            return r.visionLabels ? JSON.parse(r.visionLabels) : [];
+            return r.structuredResult ? JSON.parse(r.structuredResult) : null;
           } catch {
-            return [];
+            return null;
           }
         })(),
       })),
@@ -153,6 +267,58 @@ router.get("/vision-history", requireAuth, async (_req, res) => {
     return res.status(500).json({ error: "Failed to load vision history." });
   }
 });
+
+// Admin human verification / correction of Vision AI analysis (preserves original AI result)
+router.patch(
+  "/vision/:id/verify",
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const schema = z.object({
+        humanCorrectedCategory: z.string().trim().min(1).max(100).optional(),
+        humanCorrectedSeverity: z
+          .enum(["Critical", "High", "Medium", "Low", "Unknown"])
+          .optional(),
+        humanCorrectionNotes: z.string().trim().max(500).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!Number.isInteger(id) || !parsed.success) {
+        return res.status(400).json({ error: "Invalid verification payload." });
+      }
+
+      const db = await getDb();
+      const [existing] = await db
+        .select()
+        .from(aiAnalysis)
+        .where(eq(aiAnalysis.id, id));
+      if (!existing) {
+        return res.status(404).json({ error: "Vision analysis record not found." });
+      }
+
+      const [updated] = await db
+        .update(aiAnalysis)
+        .set({
+          reviewedByAdmin: true,
+          humanVerifiedBy: req.user!.id,
+          humanVerifiedAt: new Date(),
+          humanCorrectedCategory:
+            parsed.data.humanCorrectedCategory ?? existing.category,
+          humanCorrectedSeverity:
+            parsed.data.humanCorrectedSeverity ?? existing.priority,
+          humanCorrectionNotes: parsed.data.humanCorrectionNotes || "",
+        })
+        .where(eq(aiAnalysis.id, id))
+        .returning();
+
+      return res.json({ record: updated });
+    } catch (err) {
+      console.error("[VISION VERIFY ERROR]", err);
+      return res.status(500).json({ error: "Failed to verify vision analysis." });
+    }
+  }
+);
 
 router.post("/chat", aiLimiter, optionalAuth, async (req, res) => {
   try {

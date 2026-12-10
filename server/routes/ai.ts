@@ -268,6 +268,65 @@ router.get("/vision-history", requireAuth, async (req, res) => {
   }
 });
 
+// Delete a stored vision analysis record and its uploaded file (owner or admin)
+router.delete("/vision/:id", requireAuth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ error: "Invalid vision record ID." });
+    }
+
+    const db = await getDb();
+    const [existing] = await db
+      .select()
+      .from(aiAnalysis)
+      .where(eq(aiAnalysis.id, id));
+
+    if (!existing) {
+      return res.status(404).json({ error: "Vision record not found." });
+    }
+
+    if (req.user!.role !== "admin" && existing.userId !== req.user!.id) {
+      return res
+        .status(403)
+        .json({ error: "Forbidden: you can only delete your own vision records." });
+    }
+
+    await db.delete(aiAnalysis).where(eq(aiAnalysis.id, id));
+
+    if (existing.imageUrl) {
+      const fs = await import("node:fs");
+      const path = await import("node:path");
+      const { UPLOAD_DIR } = await import("../middleware/upload");
+      const { emergencyRequests } = await import("@shared/schema");
+
+      const [stillUsedInAi, stillUsedInEmg] = await Promise.all([
+        db
+          .select({ id: aiAnalysis.id })
+          .from(aiAnalysis)
+          .where(eq(aiAnalysis.imageUrl, existing.imageUrl)),
+        db
+          .select({ id: emergencyRequests.id })
+          .from(emergencyRequests)
+          .where(eq(emergencyRequests.imageUrl, existing.imageUrl)),
+      ]);
+
+      if (stillUsedInAi.length === 0 && stillUsedInEmg.length === 0) {
+        const safeName = path.basename(existing.imageUrl);
+        const filePath = path.join(UPLOAD_DIR, safeName);
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+        }
+      }
+    }
+
+    return res.json({ deleted: true, id });
+  } catch (err) {
+    console.error("[VISION DELETE ERROR]", err);
+    return res.status(500).json({ error: "Failed to delete vision record." });
+  }
+});
+
 // Admin human verification / correction of Vision AI analysis (preserves original AI result)
 router.patch(
   "/vision/:id/verify",

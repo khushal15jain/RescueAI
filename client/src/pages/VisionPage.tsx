@@ -552,6 +552,28 @@ export function VisionPage() {
                   {item.humanCorrectedSeverity || item.priority}
                 </p>
                 <p className="text-slate-700 line-clamp-2">{item.explanation}</p>
+                <div className="pt-1 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await apiFetch(`/api/ai/vision/${item.id}`, {
+                          method: "DELETE",
+                        });
+                        addToast({
+                          title: "Image analysis deleted",
+                          variant: "success",
+                        });
+                        await loadHistory();
+                      } catch (err: any) {
+                        addToast({ title: err.message, variant: "error" });
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-600 hover:text-rose-700 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" /> Delete
+                  </button>
+                </div>
               </div>
             ))}
           </div>

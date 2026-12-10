@@ -5,8 +5,11 @@ import type {
   EmergencyStatus,
   ClassificationMethod,
   TeamAvailability,
+  TeamOperationalStatus,
   VolunteerAvailability,
   AssignmentStatus,
+  MedicalOperationStatus,
+  MedicalUrgency,
 } from "@shared/constants";
 
 export interface User {
@@ -45,6 +48,11 @@ export interface RescueTeam {
   capacity: number;
   skills: string;
   availability: TeamAvailability;
+  operationalStatus: TeamOperationalStatus;
+  lastGpsUpdate: string | null;
+  currentEmergencyId: number | null;
+  assignedEmergencyCode?: string | null;
+  assignedEmergencyProgressPct?: number | null;
   isDemo: boolean;
   distanceKm?: number;
   skillMatch?: boolean;
@@ -93,6 +101,49 @@ export interface AiAnalysisRecord {
   createdAt: string;
 }
 
+export interface RescueUpdateRecord {
+  id: number;
+  emergencyId: number;
+  assignmentId: number | null;
+  teamId: number | null;
+  teamName?: string;
+  updatedBy: number;
+  newlyRescued: number;
+  newlyInjured: number;
+  newlyMissing: number;
+  teamStatus: TeamOperationalStatus;
+  notes: string;
+  latitude: number | null;
+  longitude: number | null;
+  createdAt: string;
+}
+
+export interface StatusHistoryRecord {
+  id: number;
+  emergencyId: number;
+  previousStatus: string | null;
+  newStatus: string;
+  changedBy: number | null;
+  reason: string;
+  isAdminOverride: boolean;
+  createdAt: string;
+}
+
+export interface MedicalOperationRecord {
+  id: number;
+  emergencyId: number;
+  injuredCount: number;
+  medicalUrgency: MedicalUrgency;
+  ambulanceRequired: boolean;
+  hospitalName: string;
+  hospitalAddress: string;
+  medicalStatus: MedicalOperationStatus;
+  handoverConfirmed: boolean;
+  handoverConfirmedAt: string | null;
+  notes: string;
+  updatedAt: string;
+}
+
 export interface EmergencyRequest {
   id: number;
   emergencyCode: string;
@@ -102,6 +153,13 @@ export interface EmergencyRequest {
   priority: PriorityLevel;
   classificationMethod: ClassificationMethod;
   affectedPeople: number;
+  rescuedCount: number;
+  injuredCount: number;
+  missingCount: number;
+  remainingCount: number;
+  rescueProgressPct: number;
+  reconciledByAdmin: boolean;
+  version: number;
   contactInfo: string;
   latitude: number;
   longitude: number;
@@ -114,6 +172,7 @@ export interface EmergencyRequest {
   updatedAt: string;
   aiAnalysis?: AiAnalysisRecord | null;
   assignedTeamName?: string | null;
+  assignedTeamNames?: string[];
 }
 
 export interface AssignmentRecord {
@@ -123,12 +182,17 @@ export interface AssignmentRecord {
   volunteerId: number | null;
   assignedBy: number;
   assignedAt: string;
+  updatedAt?: string;
   status: AssignmentStatus;
+  rescuedByTeam: number;
+  injuredByTeam: number;
+  missingByTeam: number;
   notes: string;
   isDemo: boolean;
   emergency?: EmergencyRequest | null;
   team?: RescueTeam | null;
   volunteer?: { id: number; name: string } | null;
+  rescueUpdates?: RescueUpdateRecord[];
 }
 
 export interface NotificationItem {

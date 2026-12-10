@@ -216,6 +216,105 @@ async function ensureSchema() {
     );
     CREATE INDEX IF NOT EXISTS notifications_user_idx ON notifications (user_id);
     CREATE INDEX IF NOT EXISTS notifications_read_idx ON notifications (is_read);
+    CREATE TABLE IF NOT EXISTS rescue_updates (
+      id SERIAL PRIMARY KEY,
+      emergency_id INTEGER NOT NULL REFERENCES emergency_requests(id) ON DELETE CASCADE,
+      assignment_id INTEGER REFERENCES assignments(id) ON DELETE SET NULL,
+      team_id INTEGER REFERENCES rescue_teams(id) ON DELETE SET NULL,
+      updated_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      newly_rescued INTEGER NOT NULL DEFAULT 0,
+      newly_injured INTEGER NOT NULL DEFAULT 0,
+      newly_missing INTEGER NOT NULL DEFAULT 0,
+      team_status TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      latitude DOUBLE PRECISION,
+      longitude DOUBLE PRECISION,
+      idempotency_key TEXT,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS rescue_updates_emergency_idx ON rescue_updates (emergency_id);
+    CREATE INDEX IF NOT EXISTS rescue_updates_team_idx ON rescue_updates (team_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS rescue_updates_idempotency_idx ON rescue_updates (idempotency_key);
+
+    CREATE TABLE IF NOT EXISTS emergency_status_history (
+      id SERIAL PRIMARY KEY,
+      emergency_id INTEGER NOT NULL REFERENCES emergency_requests(id) ON DELETE CASCADE,
+      previous_status TEXT,
+      new_status TEXT NOT NULL,
+      changed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      is_admin_override BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS status_history_emergency_idx ON emergency_status_history (emergency_id);
+
+    CREATE TABLE IF NOT EXISTS medical_operations (
+      id SERIAL PRIMARY KEY,
+      emergency_id INTEGER NOT NULL REFERENCES emergency_requests(id) ON DELETE CASCADE,
+      injured_count INTEGER NOT NULL DEFAULT 0,
+      medical_urgency TEXT NOT NULL DEFAULT 'MODERATE',
+      ambulance_required BOOLEAN NOT NULL DEFAULT FALSE,
+      hospital_name TEXT NOT NULL DEFAULT '',
+      hospital_address TEXT NOT NULL DEFAULT '',
+      medical_status TEXT NOT NULL DEFAULT 'NONE',
+      handover_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+      handover_confirmed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      handover_confirmed_at TIMESTAMP,
+      notes TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS medical_ops_emergency_idx ON medical_operations (emergency_id);
+
+    -- Safe incremental column migrations for existing databases
+    ALTER TABLE emergency_requests ADD COLUMN IF NOT EXISTS rescued_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE emergency_requests ADD COLUMN IF NOT EXISTS injured_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE emergency_requests ADD COLUMN IF NOT EXISTS missing_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE emergency_requests ADD COLUMN IF NOT EXISTS remaining_count INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE emergency_requests ADD COLUMN IF NOT EXISTS rescue_progress_pct INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE emergency_requests ADD COLUMN IF NOT EXISTS reconciled_by_admin BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE emergency_requests ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+    ALTER TABLE emergency_requests ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
+    CREATE UNIQUE INDEX IF NOT EXISTS emergencies_idempotency_idx ON emergency_requests (idempotency_key);
+
+    ALTER TABLE rescue_teams ADD COLUMN IF NOT EXISTS operational_status TEXT NOT NULL DEFAULT 'AVAILABLE';
+    ALTER TABLE rescue_teams ADD COLUMN IF NOT EXISTS last_gps_update TIMESTAMP;
+    ALTER TABLE rescue_teams ADD COLUMN IF NOT EXISTS current_emergency_id INTEGER;
+    CREATE INDEX IF NOT EXISTS rescue_teams_op_status_idx ON rescue_teams (operational_status);
+
+    ALTER TABLE assignments ADD COLUMN IF NOT EXISTS rescued_by_team INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE assignments ADD COLUMN IF NOT EXISTS injured_by_team INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE assignments ADD COLUMN IF NOT EXISTS missing_by_team INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE assignments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NOT NULL DEFAULT NOW();
+
+    ALTER TABLE notifications ADD COLUMN IF NOT EXISTS dedupe_key TEXT;
+    CREATE INDEX IF NOT EXISTS notifications_dedupe_idx ON notifications (dedupe_key);
+
+    -- Safe non-destructive normalization of legacy statuses if present
+    UPDATE emergency_requests SET status = 'REPORTED' WHERE status = 'Submitted';
+    UPDATE emergency_requests SET status = 'UNDER_REVIEW' WHERE status = 'Under Review';
+    UPDATE emergency_requests SET status = 'TEAM_ASSIGNED' WHERE status = 'Assigned';
+    UPDATE emergency_requests SET status = 'RESCUE_IN_PROGRESS' WHERE status = 'Rescue in Progress';
+    UPDATE emergency_requests SET status = 'RESCUE_COMPLETED' WHERE status = 'Resolved';
+    UPDATE emergency_requests SET status = 'REJECTED' WHERE status = 'Rejected';
+
+    UPDATE emergency_requests
+      SET remaining_count = GREATEST(affected_people - rescued_count, 0),
+          rescue_progress_pct = CASE
+            WHEN affected_people > 0 THEN LEAST(100, ROUND((rescued_count::numeric / affected_people::numeric) * 100)::int)
+            ELSE 0
+          END
+      WHERE rescued_count = 0 AND remaining_count = 1 AND affected_people > 1;
+
+    UPDATE rescue_teams SET operational_status = 'AVAILABLE' WHERE availability = 'available' AND operational_status = 'AVAILABLE';
+    UPDATE rescue_teams SET operational_status = 'RESCUE_IN_PROGRESS' WHERE availability = 'deployed' AND operational_status = 'AVAILABLE';
+
+    UPDATE assignments SET status = 'ASSIGNED' WHERE status = 'Assigned';
+    UPDATE assignments SET status = 'DISPATCHED' WHERE status = 'En Route';
+    UPDATE assignments SET status = 'ARRIVED' WHERE status = 'On Site';
+    UPDATE assignments SET status = 'RESCUE_COMPLETED' WHERE status = 'Completed';
+    UPDATE assignments SET status = 'CANCELLED' WHERE status = 'Cancelled';
   `;
 
   await rawExecutor.query(ddl);

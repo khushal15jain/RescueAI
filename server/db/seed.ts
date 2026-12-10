@@ -220,7 +220,8 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
         longitude: 80.6214,
         capacity: 15,
         skills: "Flood, Swift Water Boat Rescue, Cyclone, Medical",
-        availability: "available",
+        availability: "deployed",
+        operationalStatus: "DISPATCHED",
         isDemo: true,
       },
       {
@@ -233,6 +234,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
         capacity: 12,
         skills: "Fire, Infrastructure Damage, Hazmat Containment",
         availability: "deployed",
+        operationalStatus: "RESCUE_IN_PROGRESS",
         isDemo: true,
       },
       {
@@ -245,6 +247,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
         capacity: 8,
         skills: "Medical, Trauma ICU, Cardiac & Oxygen Support",
         availability: "available",
+        operationalStatus: "AVAILABLE",
         isDemo: true,
       },
       {
@@ -257,6 +260,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
         capacity: 20,
         skills: "Earthquake, Infrastructure Damage, Structural Shoring",
         availability: "available",
+        operationalStatus: "AVAILABLE",
         isDemo: true,
       },
       {
@@ -269,6 +273,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
         capacity: 14,
         skills: "Cyclone, Flood, Evacuation, Other",
         availability: "unavailable",
+        operationalStatus: "AVAILABLE",
         isDemo: true,
       },
     ])
@@ -392,7 +397,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       latitude: 16.5112,
       longitude: 80.6145,
       address: "Krishnalanka Riverbank Ward 4 (Demo Location)",
-      status: "Assigned",
+      status: "TEAM_DISPATCHED",
       keywords: ["flooded", "trapped", "roof", "elderly"],
       explanation:
         "Rule-based classification: Critical priority triggered by 'trapped on roof' and rising floodwater affecting 5 people.",
@@ -411,7 +416,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       latitude: 16.4988,
       longitude: 80.6782,
       address: "Auto Nagar Industrial Estate Block B (Demo Location)",
-      status: "Rescue in Progress",
+      status: "RESCUE_IN_PROGRESS",
       keywords: ["fire", "smoke", "breathing"],
       explanation:
         "Rule-based classification: Critical priority due to active fire spreading and respiratory distress for 3 individuals.",
@@ -430,7 +435,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       latitude: 16.5056,
       longitude: 80.6423,
       address: "Governorpet Lane 3 (Demo Location)",
-      status: "Under Review",
+      status: "UNDER_REVIEW",
       keywords: ["oxygen", "urgent", "elderly"],
       explanation:
         "Rule-based classification: High priority medical dependency involving oxygen support during power failure.",
@@ -449,7 +454,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       latitude: 16.5218,
       longitude: 80.6311,
       address: "Satyannarayanapuram Cross Rd (Demo Location)",
-      status: "Submitted",
+      status: "REPORTED",
       keywords: ["collapse", "tremor", "stuck"],
       explanation:
         "Rule-based classification: Critical structural collapse indicator with people potentially trapped.",
@@ -468,7 +473,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       latitude: 16.4795,
       longitude: 80.6845,
       address: "Poranki Coastal Road (Demo Location)",
-      status: "Submitted",
+      status: "REPORTED",
       keywords: ["cyclone", "relocation", "shelter"],
       explanation:
         "Rule-based classification: High priority severe weather displacement affecting 14 residents.",
@@ -487,7 +492,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       latitude: 16.4968,
       longitude: 80.6552,
       address: "Benz Circle Flyover North Ramp (Demo Location)",
-      status: "Under Review",
+      status: "UNDER_REVIEW",
       keywords: ["electric", "live cable", "blocking"],
       explanation:
         "Rule-based classification: High hazard electrical infrastructure damage obstructing emergency corridor.",
@@ -506,7 +511,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       latitude: 16.4892,
       longitude: 80.6489,
       address: "Moghalrajpuram Colony (Demo Location)",
-      status: "Submitted",
+      status: "REPORTED",
       keywords: ["waterlogging", "drinking water"],
       explanation:
         "Rule-based classification: Medium priority localized waterlogging with supply request for 4 people.",
@@ -525,7 +530,8 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       latitude: 16.5151,
       longitude: 80.6075,
       address: "Bhavanipuram School Gate (Demo Location)",
-      status: "Resolved",
+      status: "RESCUE_COMPLETED",
+      rescuedCount: 2,
       keywords: ["minor injuries", "dressing"],
       explanation:
         "Rule-based classification: Low priority non-life-threatening minor injury assistance.",
@@ -544,7 +550,8 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       latitude: 16.5295,
       longitude: 80.6612,
       address: "Ramavarappadu Inner Ring (Demo Location)",
-      status: "Resolved",
+      status: "INCIDENT_CLOSED",
+      rescuedCount: 1,
       keywords: ["uprooted tree", "blocking"],
       explanation:
         "Rule-based classification: Low priority road obstruction with no reported casualties.",
@@ -563,7 +570,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       latitude: 16.5065,
       longitude: 80.6641,
       address: "Tikkle Road Clinic Lane (Demo Location)",
-      status: "Assigned",
+      status: "TEAM_ASSIGNED",
       keywords: ["overflow", "clinic", "supplies"],
       explanation:
         "Rule-based classification: Medium priority flood risk to local clinic operations.",
@@ -573,6 +580,13 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
 
   const insertedEmergencies = [];
   for (const item of demoEmergenciesData) {
+    const rescued = (item as any).rescuedCount ?? 0;
+    const remaining = Math.max(item.affectedPeople - rescued, 0);
+    const pct =
+      item.affectedPeople > 0
+        ? Math.min(100, Math.round((rescued / item.affectedPeople) * 100))
+        : 0;
+
     const [inserted] = await db
       .insert(emergencyRequests)
       .values({
@@ -583,6 +597,11 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
         priority: item.priority,
         classificationMethod: item.classificationMethod,
         affectedPeople: item.affectedPeople,
+        rescuedCount: rescued,
+        injuredCount: 0,
+        missingCount: 0,
+        remainingCount: remaining,
+        rescueProgressPct: pct,
         contactInfo: item.contactInfo,
         latitude: item.latitude,
         longitude: item.longitude,
@@ -604,7 +623,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       keywords: JSON.stringify(item.keywords),
       explanation: item.explanation,
       classificationMethod: item.classificationMethod,
-      reviewedByAdmin: item.status !== "Submitted",
+      reviewedByAdmin: item.status !== "REPORTED",
     });
   }
 
@@ -616,7 +635,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       teamId: insertedTeams[0].id, // SwiftWater Alpha Unit
       volunteerId: insertedVolunteers[0].id,
       assignedBy: assignerId,
-      status: "En Route",
+      status: "DISPATCHED",
       notes: "[DEMO DATA] Boat rescue unit dispatched to Krishnalanka Ward 4.",
       isDemo: true,
     },
@@ -624,7 +643,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       emergencyId: insertedEmergencies[1].id, // DEMO-EMG-1002 Fire
       teamId: insertedTeams[1].id, // BlazeGuard
       assignedBy: assignerId,
-      status: "On Site",
+      status: "RESCUE_IN_PROGRESS",
       notes: "[DEMO DATA] Fire containment and smoke evacuation underway.",
       isDemo: true,
     },
@@ -633,7 +652,7 @@ export async function seedDemoData(options: { resetDemoOnly?: boolean } = {}) {
       teamId: insertedTeams[0].id,
       volunteerId: insertedVolunteers[1].id,
       assignedBy: assignerId,
-      status: "Assigned",
+      status: "ASSIGNED",
       notes: "[DEMO DATA] Assisting clinic supply relocation.",
       isDemo: true,
     },

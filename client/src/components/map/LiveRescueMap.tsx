@@ -25,6 +25,7 @@ import {
   EMERGENCY_CATEGORIES,
   EMERGENCY_STATUSES,
   PRIORITY_LEVELS,
+  isEmergencyClosedOrDone,
 } from "@shared/constants";
 import { useAuth } from "@/context/AuthContext";
 import {
@@ -57,7 +58,11 @@ function getPriorityColor(priority: string) {
   }
 }
 
-function createPinIcon(color: string, label: string, shape: "circle" | "square" = "circle") {
+function createPinIcon(
+  color: string,
+  label: string,
+  shape: "circle" | "square" = "circle"
+) {
   const radius = shape === "circle" ? "50%" : "6px";
   return L.divIcon({
     className: "rg-custom-marker",
@@ -81,6 +86,14 @@ function createPinIcon(color: string, label: string, shape: "circle" | "square" 
   });
 }
 
+function escapeHtml(str: string) {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 export function LiveRescueMap({
   heightClass = "h-[560px]",
   onSelectEmergency,
@@ -92,6 +105,7 @@ export function LiveRescueMap({
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const markersRef = useRef<Map<string, L.Marker>>(new Map());
   const userMarkerRef = useRef<L.CircleMarker | null>(null);
 
   const [data, setData] = useState<MapPayload>({
@@ -102,13 +116,15 @@ export function LiveRescueMap({
     resources: [],
   });
   const [loading, setLoading] = useState(true);
-  const [selectedEmergency, setSelectedEmergency] =
-    useState<EmergencyRequest | null>(null);
+  const [selectedEmergencyId, setSelectedEmergencyId] = useState<number | null>(
+    null
+  );
 
   // Filters
   const [categoryFilter, setCategoryFilter] = useState("All");
   const [priorityFilter, setPriorityFilter] = useState("All");
   const [statusFilter, setStatusFilter] = useState("All");
+  const [activeOnly, setActiveOnly] = useState(false);
   const [showDemo, setShowDemo] = useState(true);
   const [layers, setLayers] = useState({
     emergencies: true,
@@ -154,56 +170,93 @@ export function LiveRescueMap({
     layerGroupRef.current = group;
 
     return () => {
+      markersRef.current.clear();
       map.remove();
       mapRef.current = null;
       layerGroupRef.current = null;
     };
   }, []);
 
-  // Re-render markers whenever data or filters change
+  // Reconcile markers in place (never wiping & refreshing entire map on live updates)
   useEffect(() => {
     const group = layerGroupRef.current;
     const map = mapRef.current;
     if (!group || !map) return;
 
-    group.clearLayers();
+    const activeKeys = new Set<string>();
+
+    const upsertMarker = (
+      key: string,
+      lat: number,
+      lng: number,
+      icon: L.DivIcon,
+      popupHtml: string,
+      onClick?: () => void
+    ) => {
+      activeKeys.add(key);
+      const existing = markersRef.current.get(key);
+      if (existing) {
+        existing.setLatLng([lat, lng]);
+        existing.setIcon(icon);
+        existing.setPopupContent(popupHtml);
+        return;
+      }
+      const marker = L.marker([lat, lng], { icon }).bindPopup(popupHtml);
+      if (onClick) {
+        marker.on("click", onClick);
+      }
+      marker.addTo(group);
+      markersRef.current.set(key, marker);
+    };
 
     // 1. Emergencies
     if (layers.emergencies) {
       const filteredEmg = data.emergencies.filter((e) => {
         if (!showDemo && e.isDemo) return false;
-        if (categoryFilter !== "All" && e.category !== categoryFilter) return false;
-        if (priorityFilter !== "All" && e.priority !== priorityFilter) return false;
+        if (activeOnly && isEmergencyClosedOrDone(e.status)) return false;
+        if (categoryFilter !== "All" && e.category !== categoryFilter)
+          return false;
+        if (priorityFilter !== "All" && e.priority !== priorityFilter)
+          return false;
         if (statusFilter !== "All" && e.status !== statusFilter) return false;
         return true;
       });
 
       for (const e of filteredEmg) {
         const color = getPriorityColor(e.priority);
-        const marker = L.marker([e.latitude, e.longitude], {
-          icon: createPinIcon(color, "!", "circle"),
-        });
+        const teamsLabel =
+          e.assignedTeamNames && e.assignedTeamNames.length > 0
+            ? e.assignedTeamNames.join(", ")
+            : e.assignedTeamName || "Unassigned";
 
-        marker.bindPopup(`
-          <div style="min-width:220px;font-size:12px;line-height:1.45;">
+        const popupHtml = `
+          <div style="min-width:235px;font-size:12px;line-height:1.45;">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-              <strong style="font-family:monospace;color:#0F172A;">${e.emergencyCode}</strong>
-              <span style="padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;background:${color};color:white;">${e.priority}</span>
+              <strong style="font-family:monospace;color:#0F172A;">${escapeHtml(e.emergencyCode)}</strong>
+              <span style="padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;background:${color};color:white;">${escapeHtml(e.priority)}</span>
             </div>
-            <div style="font-weight:600;color:#1E293B;margin-bottom:4px;">${e.category} • ${e.status}</div>
-            <div style="color:#475569;margin-bottom:6px;">${e.description.slice(0, 110)}${e.description.length > 110 ? "..." : ""}</div>
-            <div style="color:#334155;"><strong>Affected:</strong> ${e.affectedPeople} person(s)</div>
-            <div style="color:#334155;"><strong>Location:</strong> ${e.address}</div>
-            <div style="color:#334155;"><strong>Team:</strong> ${e.assignedTeamName || "Unassigned"}</div>
+            <div style="font-weight:600;color:#1E293B;margin-bottom:4px;">${escapeHtml(e.category)} • ${escapeHtml(e.status.replace(/_/g, " "))}</div>
+            <div style="color:#475569;margin-bottom:6px;">${escapeHtml(e.description.slice(0, 110))}${e.description.length > 110 ? "..." : ""}</div>
+            <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:6px;padding:6px;margin-bottom:6px;">
+              <div><strong>Affected:</strong> ${e.affectedPeople} • <strong>Rescued:</strong> <span style="color:#047857;font-weight:700;">${e.rescuedCount}</span> • <strong>Remaining:</strong> <span style="color:#B45309;font-weight:700;">${e.remainingCount}</span></div>
+              <div><strong>Progress:</strong> ${e.rescueProgressPct}%</div>
+            </div>
+            <div style="color:#334155;"><strong>Location:</strong> ${escapeHtml(e.address)}</div>
+            <div style="color:#334155;"><strong>Team(s):</strong> ${escapeHtml(teamsLabel)}</div>
           </div>
-        `);
+        `;
 
-        marker.on("click", () => {
-          setSelectedEmergency(e);
-          onSelectEmergency?.(e);
-        });
-
-        marker.addTo(group);
+        upsertMarker(
+          `emg-${e.id}`,
+          e.latitude,
+          e.longitude,
+          createPinIcon(color, "!", "circle"),
+          popupHtml,
+          () => {
+            setSelectedEmergencyId(e.id);
+            onSelectEmergency?.(e);
+          }
+        );
       }
     }
 
@@ -211,18 +264,26 @@ export function LiveRescueMap({
     if (layers.teams) {
       for (const t of data.rescueTeams) {
         if (!showDemo && t.isDemo) continue;
-        const m = L.marker([t.latitude, t.longitude], {
-          icon: createPinIcon("#2563EB", "R", "square"),
-        });
-        m.bindPopup(`
-          <div style="font-size:12px;">
-            <strong style="color:#1D4ED8;">Rescue Team: ${t.teamName}</strong><br/>
-            <span>Leader: ${t.leaderName}</span><br/>
-            <span>Status: <strong>${t.availability}</strong> • Cap: ${t.capacity}</span><br/>
-            <span>Skills: ${t.skills}</span>
+        const lastGps = t.lastGpsUpdate
+          ? new Date(t.lastGpsUpdate).toLocaleTimeString()
+          : "Static base";
+        const popupHtml = `
+          <div style="font-size:12px;min-width:200px;">
+            <strong style="color:#1D4ED8;">Rescue Team: ${escapeHtml(t.teamName)}</strong><br/>
+            <span>Leader: ${escapeHtml(t.leaderName)}</span><br/>
+            <span>Status: <strong>${escapeHtml(t.operationalStatus.replace(/_/g, " "))}</strong> • Cap: ${t.capacity}</span><br/>
+            ${t.assignedEmergencyCode ? `<span>Mission: <strong>${escapeHtml(t.assignedEmergencyCode)}</strong> (${t.assignedEmergencyProgressPct ?? 0}%)</span><br/>` : ""}
+            <span>Last GPS: ${escapeHtml(lastGps)}</span><br/>
+            <span>Skills: ${escapeHtml(t.skills)}</span>
           </div>
-        `);
-        m.addTo(group);
+        `;
+        upsertMarker(
+          `team-${t.id}`,
+          t.latitude,
+          t.longitude,
+          createPinIcon("#2563EB", "R", "square"),
+          popupHtml
+        );
       }
     }
 
@@ -231,18 +292,21 @@ export function LiveRescueMap({
       for (const v of data.volunteers) {
         if (!showDemo && v.isDemo) continue;
         if (v.latitude === null || v.longitude === null) continue;
-        const m = L.marker([v.latitude, v.longitude], {
-          icon: createPinIcon("#0891B2", "V", "circle"),
-        });
-        m.bindPopup(`
+        const popupHtml = `
           <div style="font-size:12px;">
-            <strong style="color:#0E7490;">Volunteer: ${v.name || "Volunteer"}</strong><br/>
-            <span>Status: ${v.availability}</span><br/>
-            <span>Skills: ${v.skills}</span><br/>
+            <strong style="color:#0E7490;">Volunteer: ${escapeHtml(v.name || "Volunteer")}</strong><br/>
+            <span>Status: ${escapeHtml(v.availability)}</span><br/>
+            <span>Skills: ${escapeHtml(v.skills)}</span><br/>
             <span style="color:#64748B;">Location shared with consent</span>
           </div>
-        `);
-        m.addTo(group);
+        `;
+        upsertMarker(
+          `vol-${v.id}`,
+          v.latitude,
+          v.longitude,
+          createPinIcon("#0891B2", "V", "circle"),
+          popupHtml
+        );
       }
     }
 
@@ -250,17 +314,20 @@ export function LiveRescueMap({
     if (layers.shelters) {
       for (const s of data.shelters) {
         if (!showDemo && s.isDemo) continue;
-        const m = L.marker([s.latitude, s.longitude], {
-          icon: createPinIcon("#059669", "S", "square"),
-        });
-        m.bindPopup(`
+        const popupHtml = `
           <div style="font-size:12px;">
-            <strong style="color:#047857;">Shelter: ${s.shelterName}</strong><br/>
-            <span>${s.address}</span><br/>
+            <strong style="color:#047857;">Shelter: ${escapeHtml(s.shelterName)}</strong><br/>
+            <span>${escapeHtml(s.address)}</span><br/>
             <span>Available Capacity: <strong>${s.availableCapacity} / ${s.capacity}</strong></span>
           </div>
-        `);
-        m.addTo(group);
+        `;
+        upsertMarker(
+          `shelter-${s.id}`,
+          s.latitude,
+          s.longitude,
+          createPinIcon("#059669", "S", "square"),
+          popupHtml
+        );
       }
     }
 
@@ -269,17 +336,28 @@ export function LiveRescueMap({
       for (const r of data.resources) {
         if (!showDemo && r.isDemo) continue;
         if (r.latitude === null || r.longitude === null) continue;
-        const m = L.marker([r.latitude, r.longitude], {
-          icon: createPinIcon("#7C3AED", "P", "square"),
-        });
-        m.bindPopup(`
+        const popupHtml = `
           <div style="font-size:12px;">
-            <strong style="color:#6D28D9;">Resource: ${r.resourceName}</strong><br/>
-            <span>Type: ${r.resourceType} • Qty: ${r.quantity}</span><br/>
-            <span>Status: ${r.availability} (${r.location})</span>
+            <strong style="color:#6D28D9;">Resource: ${escapeHtml(r.resourceName)}</strong><br/>
+            <span>Type: ${escapeHtml(r.resourceType)} • Qty: ${r.quantity}</span><br/>
+            <span>Status: ${escapeHtml(r.availability)} (${escapeHtml(r.location)})</span>
           </div>
-        `);
-        m.addTo(group);
+        `;
+        upsertMarker(
+          `res-${r.id}`,
+          r.latitude,
+          r.longitude,
+          createPinIcon("#7C3AED", "P", "square"),
+          popupHtml
+        );
+      }
+    }
+
+    // Remove stale markers that are no longer visible/active
+    for (const [key, marker] of markersRef.current.entries()) {
+      if (!activeKeys.has(key)) {
+        group.removeLayer(marker);
+        markersRef.current.delete(key);
       }
     }
   }, [
@@ -288,9 +366,15 @@ export function LiveRescueMap({
     categoryFilter,
     priorityFilter,
     statusFilter,
+    activeOnly,
     showDemo,
     onSelectEmergency,
   ]);
+
+  const selectedEmergency =
+    selectedEmergencyId !== null
+      ? data.emergencies.find((e) => e.id === selectedEmergencyId) || null
+      : null;
 
   const handleLocateMe = () => {
     if (!navigator.geolocation) {
@@ -325,7 +409,8 @@ export function LiveRescueMap({
       () => {
         addToast({
           title: "Location permission denied",
-          description: "Allow location permission in your browser to center on your position.",
+          description:
+            "Allow location permission in your browser to center on your position.",
           variant: "warning",
         });
       }
@@ -335,7 +420,7 @@ export function LiveRescueMap({
   return (
     <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
       {/* Filter Bar */}
-      <div className="p-3 sm:p-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center gap-3 justify-between">
+      <div className="p-3 sm:p-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center gap-2.5 justify-between">
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={categoryFilter}
@@ -371,10 +456,20 @@ export function LiveRescueMap({
             <option value="All">All Statuses</option>
             {EMERGENCY_STATUSES.map((s) => (
               <option key={s} value={s}>
-                {s}
+                {s.replace(/_/g, " ")}
               </option>
             ))}
           </select>
+
+          <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={activeOnly}
+              onChange={(e) => setActiveOnly(e.target.checked)}
+              className="rounded text-blue-600"
+            />
+            Active Only
+          </label>
 
           <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 cursor-pointer">
             <input
@@ -383,7 +478,7 @@ export function LiveRescueMap({
               onChange={(e) => setShowDemo(e.target.checked)}
               className="rounded text-blue-600"
             />
-            Show Demo Data
+            Demo Data
           </label>
         </div>
 
@@ -399,7 +494,9 @@ export function LiveRescueMap({
             onClick={loadMapData}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B192C] hover:bg-[#16325B] text-white text-xs font-semibold"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`}
+            />
             Refresh
           </button>
         </div>
@@ -419,7 +516,10 @@ export function LiveRescueMap({
             ["resources", "Resources"],
           ] as const
         ).map(([key, label]) => (
-          <label key={key} className="inline-flex items-center gap-1.5 cursor-pointer">
+          <label
+            key={key}
+            className="inline-flex items-center gap-1.5 cursor-pointer"
+          >
             <input
               type="checkbox"
               checked={layers[key]}
@@ -433,7 +533,7 @@ export function LiveRescueMap({
         ))}
       </div>
 
-      {/* Map + Optional Side Detail Panel */}
+      {/* Map + Side Detail Drawer */}
       <div className="relative">
         <div ref={mapContainerRef} className={`w-full ${heightClass}`} />
 
@@ -506,7 +606,7 @@ export function LiveRescueMap({
                 </h4>
               </div>
               <button
-                onClick={() => setSelectedEmergency(null)}
+                onClick={() => setSelectedEmergencyId(null)}
                 className="p-1 text-slate-400 hover:text-slate-700"
               >
                 <X className="w-4 h-4" />
@@ -522,26 +622,44 @@ export function LiveRescueMap({
               {selectedEmergency.description}
             </p>
 
-            <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-1 text-xs text-slate-600">
-              <p className="flex items-center gap-1.5">
-                <Users className="w-3.5 h-3.5 text-slate-400" />
+            {/* Rescue Progress in Drawer */}
+            <div className="mt-2.5 p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] space-y-1.5">
+              <div className="flex justify-between">
                 <span>
-                  <strong>Affected:</strong> {selectedEmergency.affectedPeople}{" "}
-                  person(s)
+                  Affected: <strong>{selectedEmergency.affectedPeople}</strong>
                 </span>
-              </p>
+                <span className="text-emerald-700">
+                  Rescued: <strong>{selectedEmergency.rescuedCount}</strong>
+                </span>
+                <span className="text-amber-700">
+                  Remaining: <strong>{selectedEmergency.remainingCount}</strong>
+                </span>
+              </div>
+              <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-emerald-600"
+                  style={{ width: `${selectedEmergency.rescueProgressPct}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-1 text-xs text-slate-600">
               <p className="flex items-start gap-1.5">
                 <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
                 <span>
-                  {selectedEmergency.address} ({selectedEmergency.latitude.toFixed(4)},{" "}
+                  {selectedEmergency.address} (
+                  {selectedEmergency.latitude.toFixed(4)},{" "}
                   {selectedEmergency.longitude.toFixed(4)})
                 </span>
               </p>
               <p className="flex items-center gap-1.5">
                 <Shield className="w-3.5 h-3.5 text-slate-400" />
                 <span>
-                  <strong>Assigned Team:</strong>{" "}
-                  {selectedEmergency.assignedTeamName || "Pending Assignment"}
+                  <strong>Team(s):</strong>{" "}
+                  {selectedEmergency.assignedTeamNames?.length
+                    ? selectedEmergency.assignedTeamNames.join(", ")
+                    : selectedEmergency.assignedTeamName ||
+                      "Pending Assignment"}
                 </span>
               </p>
               <div className="pt-1">

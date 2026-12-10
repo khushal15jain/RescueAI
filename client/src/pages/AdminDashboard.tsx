@@ -17,6 +17,7 @@ import {
   Plus,
   X,
   Printer,
+  HeartPulse,
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -37,10 +38,15 @@ import {
   type VolunteerProfile,
   type Shelter,
   type ResourceItem,
+  type RescueUpdateRecord,
+  type StatusHistoryRecord,
+  type MedicalOperationRecord,
 } from "@/lib/api";
 import {
   EMERGENCY_CATEGORIES,
   EMERGENCY_STATUSES,
+  MEDICAL_OPERATION_STATUSES,
+  MEDICAL_URGENCIES,
   PRIORITY_LEVELS,
 } from "@shared/constants";
 import { useAuth } from "@/context/AuthContext";
@@ -85,15 +91,35 @@ export function AdminDashboard() {
   const [resources, setResources] = useState<ResourceItem[]>([]);
   const [apiDocs, setApiDocs] = useState<any>(null);
 
-  // Emergency filters & selected detail
+  // Emergency filters, pagination & selected detail modal
   const [searchQuery, setSearchQuery] = useState("");
   const [priorityFilter, setPriorityFilter] = useState("All");
   const [statusFilter, setStatusFilter] = useState("All");
+  const [page, setPage] = useState(1);
+  const pageSize = 10;
+
   const [selectedEmergency, setSelectedEmergency] =
     useState<EmergencyRequest | null>(null);
+  const [selectedDetail, setSelectedDetail] = useState<{
+    rescueUpdates: RescueUpdateRecord[];
+    statusHistory: StatusHistoryRecord[];
+    medicalOperation: MedicalOperationRecord | null;
+  } | null>(null);
+
   const [overrideCat, setOverrideCat] = useState("Flood");
   const [overridePriority, setOverridePriority] = useState("Critical");
   const [overrideReason, setOverrideReason] = useState("");
+  const [statusOverrideVal, setStatusOverrideVal] = useState("UNDER_REVIEW");
+  const [statusOverrideReason, setStatusOverrideReason] = useState("");
+  const [reconcileCount, setReconcileCount] = useState("");
+  const [reconcileReason, setReconcileReason] = useState("");
+
+  // Medical modal fields
+  const [medHospital, setMedHospital] = useState("");
+  const [medHospitalAddr, setMedHospitalAddr] = useState("");
+  const [medUrgency, setMedUrgency] = useState("HIGH");
+  const [medStatus, setMedStatus] = useState("TRIAGE_NEEDED");
+  const [medAmbulance, setMedAmbulance] = useState(true);
 
   // Smart Resource Allocation state
   const [allocEmergencyId, setAllocEmergencyId] = useState<number | null>(null);
@@ -101,9 +127,11 @@ export function AdminDashboard() {
     emergency: EmergencyRequest;
     recommendedTeams: RescueTeam[];
     nearbyShelters: Shelter[];
+    assignments: any[];
   } | null>(null);
   const [selectedVolunteerId, setSelectedVolunteerId] = useState<string>("");
   const [allocNotes, setAllocNotes] = useState("");
+  const [allowConcurrent, setAllowConcurrent] = useState(false);
 
   // Add Team / Shelter forms
   const [newTeam, setNewTeam] = useState({
@@ -138,7 +166,9 @@ export function AdminDashboard() {
       ] = await Promise.all([
         apiFetch<{ statistics: any }>("/api/admin/statistics"),
         apiFetch<{ analytics: any }>("/api/admin/analytics"),
-        apiFetch<{ emergencies: EmergencyRequest[] }>("/api/emergencies"),
+        apiFetch<{ emergencies: EmergencyRequest[] }>(
+          "/api/emergencies?limit=100"
+        ),
         apiFetch<{ rescueTeams: RescueTeam[] }>("/api/rescue-teams"),
         apiFetch<{ volunteers: VolunteerProfile[] }>("/api/volunteers"),
         apiFetch<{ shelters: Shelter[] }>("/api/shelters"),
@@ -157,8 +187,11 @@ export function AdminDashboard() {
 
       if (!allocEmergencyId && emgRes.emergencies.length > 0) {
         const firstOpen =
-          emgRes.emergencies.find((e) => e.status !== "Resolved") ||
-          emgRes.emergencies[0];
+          emgRes.emergencies.find(
+            (e) =>
+              e.status !== "RESCUE_COMPLETED" &&
+              e.status !== "INCIDENT_CLOSED"
+          ) || emgRes.emergencies[0];
         setAllocEmergencyId(firstOpen.id);
       }
     } catch (err) {
@@ -178,10 +211,45 @@ export function AdminDashboard() {
       emergency: EmergencyRequest;
       recommendedTeams: RescueTeam[];
       nearbyShelters: Shelter[];
+      assignments: any[];
     }>(`/api/emergencies/${allocEmergencyId}`)
       .then((res) => setAllocDetail(res))
       .catch(() => {});
   }, [allocEmergencyId, lastRealtimeTick]);
+
+  const openEmergencyModal = async (e: EmergencyRequest) => {
+    setSelectedEmergency(e);
+    setOverrideCat(e.category);
+    setOverridePriority(e.priority);
+    setOverrideReason("");
+    setStatusOverrideVal(e.status);
+    setStatusOverrideReason("");
+    setReconcileCount(String(e.affectedPeople));
+    setReconcileReason("");
+    try {
+      const detail = await apiFetch<any>(`/api/emergencies/${e.id}`);
+      setSelectedDetail({
+        rescueUpdates: detail.rescueUpdates || [],
+        statusHistory: detail.statusHistory || [],
+        medicalOperation: detail.medicalOperation || null,
+      });
+      if (detail.medicalOperation) {
+        setMedHospital(detail.medicalOperation.hospitalName || "");
+        setMedHospitalAddr(detail.medicalOperation.hospitalAddress || "");
+        setMedUrgency(detail.medicalOperation.medicalUrgency || "HIGH");
+        setMedStatus(detail.medicalOperation.medicalStatus || "TRIAGE_NEEDED");
+        setMedAmbulance(Boolean(detail.medicalOperation.ambulanceRequired));
+      } else {
+        setMedHospital("");
+        setMedHospitalAddr("");
+        setMedUrgency("MODERATE");
+        setMedStatus("TRIAGE_NEEDED");
+        setMedAmbulance(e.injuredCount > 0);
+      }
+    } catch {
+      setSelectedDetail(null);
+    }
+  };
 
   if (!user || user.role !== "admin") {
     return (
@@ -198,18 +266,22 @@ export function AdminDashboard() {
     );
   }
 
-  const updateEmergencyStatus = async (id: number, status: string) => {
+  const updateEmergencyStatus = async (
+    id: number,
+    status: string,
+    override = false,
+    reason?: string
+  ) => {
     try {
       await apiFetch(`/api/emergencies/${id}/status`, {
         method: "PATCH",
-        body: JSON.stringify({ status }),
+        body: JSON.stringify({ status, override, reason }),
       });
       addToast({ title: `Status updated to ${status}`, variant: "success" });
       await loadAll();
       if (selectedEmergency?.id === id) {
-        setSelectedEmergency((prev) =>
-          prev ? { ...prev, status: status as any } : null
-        );
+        const refreshed = emergencies.find((x) => x.id === id);
+        if (refreshed) openEmergencyModal({ ...refreshed, status: status as any });
       }
     } catch (err: any) {
       addToast({ title: err.message, variant: "error" });
@@ -239,6 +311,56 @@ export function AdminDashboard() {
     }
   };
 
+  const saveReconciliation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedEmergency) return;
+    try {
+      await apiFetch(`/api/emergencies/${selectedEmergency.id}/reconcile`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          affectedPeople: Number(reconcileCount),
+          reason: reconcileReason,
+        }),
+      });
+      addToast({ title: "Affected count reconciled", variant: "success" });
+      await loadAll();
+      setSelectedEmergency(null);
+    } catch (err: any) {
+      addToast({ title: err.message, variant: "error" });
+    }
+  };
+
+  const saveMedicalOps = async (confirmHandover = false) => {
+    if (!selectedEmergency) return;
+    try {
+      const res = await apiFetch<{ medicalOperation: MedicalOperationRecord }>(
+        `/api/emergencies/${selectedEmergency.id}/medical`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            hospitalName: medHospital,
+            hospitalAddress: medHospitalAddr,
+            medicalUrgency: medUrgency,
+            medicalStatus: medStatus,
+            ambulanceRequired: medAmbulance,
+            confirmHandover,
+          }),
+        }
+      );
+      setSelectedDetail((prev) =>
+        prev ? { ...prev, medicalOperation: res.medicalOperation } : prev
+      );
+      addToast({
+        title: confirmHandover
+          ? "Patient handover confirmed"
+          : "Medical coordination updated",
+        variant: "success",
+      });
+    } catch (err: any) {
+      addToast({ title: err.message, variant: "error" });
+    }
+  };
+
   const assignTeamToEmergency = async (teamId: number) => {
     if (!allocEmergencyId) return;
     try {
@@ -249,6 +371,7 @@ export function AdminDashboard() {
           teamId,
           volunteerId: selectedVolunteerId ? Number(selectedVolunteerId) : null,
           notes: allocNotes,
+          allowConcurrent,
         }),
       });
       addToast({
@@ -268,7 +391,10 @@ export function AdminDashboard() {
     try {
       await apiFetch(`/api/rescue-teams/${id}/availability`, {
         method: "PATCH",
-        body: JSON.stringify({ availability }),
+        body: JSON.stringify({
+          availability,
+          operationalStatus: availability === "available" ? "AVAILABLE" : undefined,
+        }),
       });
       addToast({ title: "Team availability updated", variant: "success" });
       await loadAll();
@@ -340,7 +466,8 @@ export function AdminDashboard() {
       await apiFetch("/api/admin/demo/reset", { method: "POST" });
       addToast({
         title: "Demo data reset",
-        description: "All demo records restored cleanly; real submissions preserved.",
+        description:
+          "All demo records restored cleanly; real submissions preserved.",
         variant: "success",
       });
       await loadAll();
@@ -356,11 +483,15 @@ export function AdminDashboard() {
       "Priority",
       "Status",
       "AffectedPeople",
+      "RescuedCount",
+      "RemainingCount",
+      "InjuredCount",
+      "MissingCount",
+      "RescueProgressPct",
       "Latitude",
       "Longitude",
       "Address",
-      "ClassificationMethod",
-      "AssignedTeam",
+      "AssignedTeams",
       "IsDemo",
       "CreatedAt",
     ];
@@ -370,11 +501,15 @@ export function AdminDashboard() {
       e.priority,
       e.status,
       e.affectedPeople,
+      e.rescuedCount,
+      e.remainingCount,
+      e.injuredCount,
+      e.missingCount,
+      e.rescueProgressPct,
       e.latitude,
       e.longitude,
       `"${e.address.replace(/"/g, '""')}"`,
-      e.classificationMethod,
-      `"${(e.assignedTeamName || "Unassigned").replace(/"/g, '""')}"`,
+      `"${(e.assignedTeamNames?.join("; ") || e.assignedTeamName || "Unassigned").replace(/"/g, '""')}"`,
       e.isDemo,
       e.createdAt,
     ]);
@@ -399,6 +534,16 @@ export function AdminDashboard() {
     }
     return true;
   });
+
+  const totalPages = Math.max(
+    1,
+    Math.ceil(filteredEmergencies.length / pageSize)
+  );
+  const safePage = Math.min(page, totalPages);
+  const pagedEmergencies = filteredEmergencies.slice(
+    (safePage - 1) * pageSize,
+    safePage * pageSize
+  );
 
   const navItems: Array<{ id: AdminTab; label: string; icon: any }> = [
     { id: "overview", label: "1. Overview", icon: LayoutDashboard },
@@ -487,15 +632,20 @@ export function AdminDashboard() {
         {/* 1. OVERVIEW */}
         {activeTab === "overview" && stats && (
           <div className="space-y-6">
-            <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3">
               {[
-                { label: "Total Requests", val: stats.totalEmergencies, accent: "border-t-slate-800" },
+                { label: "Total Emergencies", val: stats.totalEmergencies, accent: "border-t-slate-800" },
+                { label: "Active Emergencies", val: stats.activeEmergencies, accent: "border-t-amber-500 text-amber-700" },
                 { label: "Critical Active", val: stats.criticalEmergencies, accent: "border-t-red-600 text-red-700" },
-                { label: "High Priority", val: stats.highPriorityEmergencies, accent: "border-t-orange-500 text-orange-700" },
-                { label: "Active Teams", val: stats.activeRescueTeams, accent: "border-t-blue-600 text-blue-700" },
+                { label: "Total Affected", val: stats.totalAffectedPeople, accent: "border-t-slate-600" },
+                { label: "Total Rescued", val: stats.totalRescuedPeople, accent: "border-t-emerald-600 text-emerald-700" },
+                { label: "Remaining", val: stats.totalRemainingPeople, accent: "border-t-orange-500 text-orange-700" },
+                { label: "Injured", val: stats.totalInjuredPeople, accent: "border-t-rose-500 text-rose-700" },
+                { label: "Missing", val: stats.totalMissingPeople, accent: "border-t-red-400 text-red-600" },
+                { label: "Avail Teams", val: stats.availableRescueTeams, accent: "border-t-blue-500 text-blue-700" },
+                { label: "Dispatched Teams", val: stats.dispatchedRescueTeams, accent: "border-t-indigo-600 text-indigo-700" },
+                { label: "Completed Ops", val: stats.completedRescueOperations, accent: "border-t-teal-600 text-teal-700" },
                 { label: "Avail Volunteers", val: stats.availableVolunteers, accent: "border-t-cyan-500 text-cyan-700" },
-                { label: "Resolved", val: stats.resolvedRequests, accent: "border-t-emerald-600 text-emerald-700" },
-                { label: "Pending", val: stats.pendingRequests, accent: "border-t-amber-500 text-amber-700" },
               ].map((card) => (
                 <div
                   key={card.label}
@@ -562,7 +712,7 @@ export function AdminDashboard() {
             <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs">
               <div className="flex items-center justify-between mb-3">
                 <h2 className="text-sm font-bold text-slate-900">
-                  Latest Emergency Incidents
+                  Live Rescue Progress Monitoring
                 </h2>
                 <button
                   onClick={() => setActiveTab("emergencies")}
@@ -579,7 +729,7 @@ export function AdminDashboard() {
                       <th className="py-2.5 px-3">Category</th>
                       <th className="py-2.5 px-3">Priority</th>
                       <th className="py-2.5 px-3">Status</th>
-                      <th className="py-2.5 px-3">Affected</th>
+                      <th className="py-2.5 px-3">Rescue Progress</th>
                       <th className="py-2.5 px-3">Location</th>
                     </tr>
                   </thead>
@@ -596,7 +746,22 @@ export function AdminDashboard() {
                         <td className="py-2.5 px-3">
                           <StatusBadge status={e.status} />
                         </td>
-                        <td className="py-2.5 px-3">{e.affectedPeople}</td>
+                        <td className="py-2.5 px-3 min-w-[160px]">
+                          <div className="flex justify-between text-[11px] mb-1">
+                            <span>
+                              {e.rescuedCount}/{e.affectedPeople} rescued
+                            </span>
+                            <span className="font-bold">
+                              {e.rescueProgressPct}%
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-emerald-600"
+                              style={{ width: `${e.rescueProgressPct}%` }}
+                            />
+                          </div>
+                        </td>
                         <td className="py-2.5 px-3 text-slate-600 truncate max-w-[200px]">
                           {e.address}
                         </td>
@@ -618,14 +783,20 @@ export function AdminDashboard() {
                 <input
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setPage(1);
+                  }}
                   placeholder="Search ID, address, or description..."
                   className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-300 text-xs"
                 />
               </div>
               <select
                 value={priorityFilter}
-                onChange={(e) => setPriorityFilter(e.target.value)}
+                onChange={(e) => {
+                  setPriorityFilter(e.target.value);
+                  setPage(1);
+                }}
                 className="px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white"
               >
                 <option value="All">All Priorities</option>
@@ -637,13 +808,16 @@ export function AdminDashboard() {
               </select>
               <select
                 value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setPage(1);
+                }}
                 className="px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white"
               >
                 <option value="All">All Statuses</option>
                 {EMERGENCY_STATUSES.map((s) => (
                   <option key={s} value={s}>
-                    {s}
+                    {s.replace(/_/g, " ")}
                   </option>
                 ))}
               </select>
@@ -655,14 +829,15 @@ export function AdminDashboard() {
                   <tr>
                     <th className="py-3 px-4">ID</th>
                     <th className="py-3 px-4">Category & Desc</th>
+                    <th className="py-3 px-4">Progress</th>
                     <th className="py-3 px-4">AI Priority</th>
-                    <th className="py-3 px-4">Status Control</th>
-                    <th className="py-3 px-4">Team</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4">Team(s)</th>
                     <th className="py-3 px-4">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredEmergencies.map((e) => (
+                  {pagedEmergencies.map((e) => (
                     <tr key={e.id} className="hover:bg-slate-50">
                       <td className="py-3 px-4 font-mono font-bold whitespace-nowrap">
                         <div>{e.emergencyCode}</div>
@@ -679,6 +854,23 @@ export function AdminDashboard() {
                           {e.address}
                         </p>
                       </td>
+                      <td className="py-3 px-4 min-w-[140px]">
+                        <div className="text-[11px] space-y-0.5">
+                          <span className="font-bold text-emerald-700">
+                            {e.rescuedCount} rescued
+                          </span>{" "}
+                          /{" "}
+                          <span className="text-amber-700">
+                            {e.remainingCount} left
+                          </span>
+                          <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-emerald-600"
+                              style={{ width: `${e.rescueProgressPct}%` }}
+                            />
+                          </div>
+                        </div>
+                      </td>
                       <td className="py-3 px-4 space-y-1">
                         <PriorityBadge priority={e.priority} />
                         <div>
@@ -688,34 +880,19 @@ export function AdminDashboard() {
                         </div>
                       </td>
                       <td className="py-3 px-4">
-                        <select
-                          value={e.status}
-                          onChange={(ev) =>
-                            updateEmergencyStatus(e.id, ev.target.value)
-                          }
-                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium"
-                        >
-                          {EMERGENCY_STATUSES.map((s) => (
-                            <option key={s} value={s}>
-                              {s}
-                            </option>
-                          ))}
-                        </select>
+                        <StatusBadge status={e.status} />
                       </td>
                       <td className="py-3 px-4 text-slate-700">
-                        {e.assignedTeamName || "Unassigned"}
+                        {e.assignedTeamNames?.length
+                          ? e.assignedTeamNames.join(", ")
+                          : e.assignedTeamName || "Unassigned"}
                       </td>
                       <td className="py-3 px-4 space-x-2 whitespace-nowrap">
                         <button
-                          onClick={() => {
-                            setSelectedEmergency(e);
-                            setOverrideCat(e.category);
-                            setOverridePriority(e.priority);
-                            setOverrideReason("");
-                          }}
+                          onClick={() => openEmergencyModal(e)}
                           className="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-700 cursor-pointer"
                         >
-                          Review / AI
+                          Details / Verify
                         </button>
                         <button
                           onClick={() => {
@@ -731,16 +908,47 @@ export function AdminDashboard() {
                   ))}
                 </tbody>
               </table>
+
+              {/* Pagination */}
+              <div className="p-3 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                <span>
+                  Showing {pagedEmergencies.length} of{" "}
+                  {filteredEmergencies.length} incidents (Page {safePage} of{" "}
+                  {totalPages})
+                </span>
+                <div className="flex gap-2">
+                  <button
+                    disabled={safePage <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    className="px-3 py-1 rounded border border-slate-300 disabled:opacity-40 cursor-pointer"
+                  >
+                    Prev
+                  </button>
+                  <button
+                    disabled={safePage >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                    className="px-3 py-1 rounded border border-slate-300 disabled:opacity-40 cursor-pointer"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
             </div>
 
-            {/* Detail & AI Review Modal */}
+            {/* Detail, Verification, Medical, Reconciliation & History Modal */}
             {selectedEmergency && (
               <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-                <div className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
+                <div className="bg-white rounded-2xl max-w-2xl w-full p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto">
                   <div className="flex items-center justify-between">
-                    <h3 className="font-bold text-slate-900">
-                      Review {selectedEmergency.emergencyCode}
-                    </h3>
+                    <div>
+                      <h3 className="font-bold text-slate-900 text-base">
+                        Incident Control: {selectedEmergency.emergencyCode}
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Contact: {selectedEmergency.contactInfo || "N/A"} •{" "}
+                        {selectedEmergency.address}
+                      </p>
+                    </div>
                     <button
                       onClick={() => setSelectedEmergency(null)}
                       className="p-1 text-slate-400 hover:text-slate-700"
@@ -761,23 +969,222 @@ export function AdminDashboard() {
                     />
                   )}
 
-                  {selectedEmergency.aiAnalysis && (
-                    <div className="p-3 rounded-xl bg-cyan-50 border border-cyan-200 text-xs space-y-1">
-                      <p className="font-bold text-cyan-950">
-                        AI Explanation:
+                  {/* Admin Status Override with Audit */}
+                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                    <p className="text-xs font-bold text-slate-800 uppercase">
+                      Status Control & Admin Override (Audited)
+                    </p>
+                    <div className="grid sm:grid-cols-3 gap-2">
+                      <select
+                        value={statusOverrideVal}
+                        onChange={(e) => setStatusOverrideVal(e.target.value)}
+                        className="px-2.5 py-2 rounded-lg border border-slate-300 text-xs bg-white"
+                      >
+                        {EMERGENCY_STATUSES.map((s) => (
+                          <option key={s} value={s}>
+                            {s.replace(/_/g, " ")}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={statusOverrideReason}
+                        onChange={(e) =>
+                          setStatusOverrideReason(e.target.value)
+                        }
+                        placeholder="Audit reason..."
+                        className="px-2.5 py-2 rounded-lg border border-slate-300 text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateEmergencyStatus(
+                            selectedEmergency.id,
+                            statusOverrideVal,
+                            true,
+                            statusOverrideReason ||
+                              "Administrator status verification/override"
+                          )
+                        }
+                        className="px-3 py-2 rounded-lg bg-blue-600 text-white text-xs font-bold cursor-pointer"
+                      >
+                        Apply Status
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Medical Rescue Coordination */}
+                  <div className="p-3.5 rounded-xl bg-orange-50/60 border border-orange-200 space-y-2.5">
+                    <p className="text-xs font-bold text-orange-900 uppercase flex items-center gap-1.5">
+                      <HeartPulse className="w-4 h-4 text-orange-600" />
+                      Medical Rescue Coordination (Injured:{" "}
+                      {selectedEmergency.injuredCount})
+                    </p>
+                    <div className="grid sm:grid-cols-2 gap-2 text-xs">
+                      <input
+                        placeholder="Assigned Hospital Name"
+                        value={medHospital}
+                        onChange={(e) => setMedHospital(e.target.value)}
+                        className="px-3 py-2 rounded-lg border border-orange-200 bg-white"
+                      />
+                      <input
+                        placeholder="Hospital Address"
+                        value={medHospitalAddr}
+                        onChange={(e) => setMedHospitalAddr(e.target.value)}
+                        className="px-3 py-2 rounded-lg border border-orange-200 bg-white"
+                      />
+                      <select
+                        value={medUrgency}
+                        onChange={(e) => setMedUrgency(e.target.value)}
+                        className="px-3 py-2 rounded-lg border border-orange-200 bg-white"
+                      >
+                        {MEDICAL_URGENCIES.map((u) => (
+                          <option key={u} value={u}>
+                            Urgency: {u}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={medStatus}
+                        onChange={(e) => setMedStatus(e.target.value)}
+                        className="px-3 py-2 rounded-lg border border-orange-200 bg-white"
+                      >
+                        {MEDICAL_OPERATION_STATUSES.filter(
+                          (s) => s !== "PATIENT_HANDOVER_CONFIRMED"
+                        ).map((s) => (
+                          <option key={s} value={s}>
+                            {s.replace(/_/g, " ")}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={medAmbulance}
+                          onChange={(e) => setMedAmbulance(e.target.checked)}
+                        />
+                        Ambulance Required
+                      </label>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => saveMedicalOps(false)}
+                          className="px-3 py-1.5 rounded-lg bg-orange-600 text-white font-bold cursor-pointer"
+                        >
+                          Save Medical Plan
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => saveMedicalOps(true)}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer"
+                        >
+                          Confirm Patient Handover
+                        </button>
+                      </div>
+                    </div>
+                    {selectedDetail?.medicalOperation?.handoverConfirmed && (
+                      <p className="text-[11px] font-bold text-emerald-700">
+                        ✓ Patient Handover Confirmed at{" "}
+                        {selectedDetail.medicalOperation.handoverConfirmedAt
+                          ? new Date(
+                              selectedDetail.medicalOperation.handoverConfirmedAt
+                            ).toLocaleString()
+                          : ""}
                       </p>
-                      <p className="text-slate-700">
-                        {selectedEmergency.aiAnalysis.explanation}
-                      </p>
+                    )}
+                  </div>
+
+                  {/* Admin Affected Count Reconciliation */}
+                  <form
+                    onSubmit={saveReconciliation}
+                    className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2"
+                  >
+                    <p className="text-xs font-bold text-slate-800 uppercase">
+                      Reconcile Total Affected Count
+                    </p>
+                    <div className="grid sm:grid-cols-3 gap-2">
+                      <input
+                        type="number"
+                        min={selectedEmergency.rescuedCount}
+                        value={reconcileCount}
+                        onChange={(e) => setReconcileCount(e.target.value)}
+                        className="px-3 py-2 rounded-lg border border-slate-300 text-xs bg-white"
+                      />
+                      <input
+                        required
+                        placeholder="Reconciliation reason..."
+                        value={reconcileReason}
+                        onChange={(e) => setReconcileReason(e.target.value)}
+                        className="px-3 py-2 rounded-lg border border-slate-300 text-xs bg-white"
+                      />
+                      <button
+                        type="submit"
+                        className="px-3 py-2 rounded-lg bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                      >
+                        Reconcile Count
+                      </button>
+                    </div>
+                  </form>
+
+                  {/* Immutable Rescue Update & Status Audit History */}
+                  {selectedDetail && (
+                    <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                      <div className="p-3 rounded-xl border border-slate-200 space-y-1.5 max-h-44 overflow-y-auto">
+                        <p className="font-bold text-slate-800">
+                          Rescue Updates ({selectedDetail.rescueUpdates.length})
+                        </p>
+                        {selectedDetail.rescueUpdates.length === 0 ? (
+                          <p className="text-slate-400">No rescue updates yet.</p>
+                        ) : (
+                          selectedDetail.rescueUpdates.map((u) => (
+                            <div
+                              key={u.id}
+                              className="p-2 rounded bg-slate-50 border border-slate-100"
+                            >
+                              <p className="font-semibold">
+                                {u.teamName}: +{u.newlyRescued} rescued, +
+                                {u.newlyInjured} injured
+                              </p>
+                              <p className="text-slate-500">
+                                {u.teamStatus} • {u.notes}
+                              </p>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                      <div className="p-3 rounded-xl border border-slate-200 space-y-1.5 max-h-44 overflow-y-auto">
+                        <p className="font-bold text-slate-800">
+                          Status Audit ({selectedDetail.statusHistory.length})
+                        </p>
+                        {selectedDetail.statusHistory.length === 0 ? (
+                          <p className="text-slate-400">No status history.</p>
+                        ) : (
+                          selectedDetail.statusHistory.map((h) => (
+                            <div
+                              key={h.id}
+                              className="p-2 rounded bg-slate-50 border border-slate-100"
+                            >
+                              <p className="font-semibold">
+                                {h.previousStatus || "NEW"} → {h.newStatus}
+                                {h.isAdminOverride ? " (Override)" : ""}
+                              </p>
+                              <p className="text-slate-500">{h.reason}</p>
+                            </div>
+                          ))
+                        )}
+                      </div>
                     </div>
                   )}
 
+                  {/* AI Classification Review */}
                   <form
                     onSubmit={saveClassificationOverride}
                     className="space-y-3 pt-2 border-t border-slate-200"
                   >
                     <p className="text-xs font-bold text-slate-800 uppercase">
-                      Admin Classification Review & Override
+                      AI Classification Review & Override
                     </p>
                     <div className="grid grid-cols-2 gap-3">
                       <div>
@@ -845,7 +1252,8 @@ export function AdminDashboard() {
                   <tr>
                     <th className="py-3 px-4">Team</th>
                     <th className="py-3 px-4">Leader & Contact</th>
-                    <th className="py-3 px-4">Skills & Cap</th>
+                    <th className="py-3 px-4">Location Monitoring</th>
+                    <th className="py-3 px-4">Operational Status</th>
                     <th className="py-3 px-4">Availability</th>
                   </tr>
                 </thead>
@@ -859,9 +1267,18 @@ export function AdminDashboard() {
                         <p>{t.leaderName}</p>
                         <p className="text-slate-500">{t.contact}</p>
                       </td>
+                      <td className="py-3 px-4 font-mono text-[11px]">
+                        <div>
+                          {t.latitude.toFixed(4)}, {t.longitude.toFixed(4)}
+                        </div>
+                        <div className="font-sans text-slate-400">
+                          {t.lastGpsUpdate
+                            ? `Updated: ${new Date(t.lastGpsUpdate).toLocaleTimeString()}`
+                            : "Static base"}
+                        </div>
+                      </td>
                       <td className="py-3 px-4">
-                        <p>{t.skills}</p>
-                        <p className="text-slate-500">Capacity: {t.capacity}</p>
+                        <StatusBadge status={t.operationalStatus} />
                       </td>
                       <td className="py-3 px-4">
                         <select
@@ -1037,21 +1454,19 @@ export function AdminDashboard() {
                       <td className="py-3 px-4 text-slate-600">{s.address}</td>
                       <td className="py-3 px-4">{s.capacity}</td>
                       <td className="py-3 px-4">
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="number"
-                            defaultValue={s.availableCapacity}
-                            min={0}
-                            max={s.capacity}
-                            onBlur={(e) => {
-                              const val = Number(e.target.value);
-                              if (val !== s.availableCapacity) {
-                                updateShelterCapacity(s.id, val);
-                              }
-                            }}
-                            className="w-20 px-2 py-1 rounded border border-slate-300 text-xs"
-                          />
-                        </div>
+                        <input
+                          type="number"
+                          defaultValue={s.availableCapacity}
+                          min={0}
+                          max={s.capacity}
+                          onBlur={(e) => {
+                            const val = Number(e.target.value);
+                            if (val !== s.availableCapacity) {
+                              updateShelterCapacity(s.id, val);
+                            }
+                          }}
+                          className="w-20 px-2 py-1 rounded border border-slate-300 text-xs"
+                        />
                       </td>
                     </tr>
                   ))}
@@ -1146,11 +1561,11 @@ export function AdminDashboard() {
             <div className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h2 className="text-sm font-bold text-slate-900">
-                  Smart Geospatial Resource Allocation (Human-Approved Dispatch)
+                  Smart Geospatial Resource Allocation (Multi-Team Capable)
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Teams are ranked by Haversine distance, availability, capacity,
-                  and skill match. Assignments require explicit admin click.
+                  and skill match. Assignments require explicit admin approval.
                 </p>
               </div>
 
@@ -1176,10 +1591,32 @@ export function AdminDashboard() {
                       Recommended Rescue Teams for{" "}
                       <span className="font-mono text-blue-700">
                         {allocDetail.emergency.emergencyCode}
-                      </span>
+                      </span>{" "}
+                      ({allocDetail.emergency.remainingCount} remaining)
                     </h3>
                     <PriorityBadge priority={allocDetail.emergency.priority} />
                   </div>
+
+                  {allocDetail.assignments &&
+                    allocDetail.assignments.length > 0 && (
+                      <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-xs space-y-1">
+                        <p className="font-bold text-indigo-950">
+                          Currently Assigned Units (
+                          {allocDetail.assignments.length}):
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          {allocDetail.assignments.map((a: any) => (
+                            <span
+                              key={a.id}
+                              className="px-2.5 py-1 rounded-lg bg-white border border-indigo-200 font-semibold"
+                            >
+                              {a.team?.teamName || "Volunteer"} ({a.status}) —
+                              Rescued: {a.rescuedByTeam}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                   <div className="grid sm:grid-cols-2 gap-3">
                     <select
@@ -1187,7 +1624,9 @@ export function AdminDashboard() {
                       onChange={(e) => setSelectedVolunteerId(e.target.value)}
                       className="px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white"
                     >
-                      <option value="">Optional: Attach Available Volunteer</option>
+                      <option value="">
+                        Optional: Attach Available Volunteer
+                      </option>
                       {volunteers
                         .filter((v) => v.availability === "available")
                         .map((v) => (
@@ -1205,6 +1644,15 @@ export function AdminDashboard() {
                     />
                   </div>
 
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={allowConcurrent}
+                      onChange={(e) => setAllowConcurrent(e.target.checked)}
+                    />
+                    Allow reassigning busy team (concurrent override)
+                  </label>
+
                   <div className="space-y-3">
                     {allocDetail.recommendedTeams.map((t) => (
                       <div
@@ -1219,15 +1667,7 @@ export function AdminDashboard() {
                             <span className="px-2 py-0.5 rounded-full bg-cyan-100 text-cyan-800 font-bold">
                               Score: {t.suitabilityScore}
                             </span>
-                            <span
-                              className={`px-2 py-0.5 rounded text-[11px] font-semibold capitalize ${
-                                t.availability === "available"
-                                  ? "bg-emerald-100 text-emerald-800"
-                                  : "bg-slate-200 text-slate-700"
-                              }`}
-                            >
-                              {t.availability}
-                            </span>
+                            <StatusBadge status={t.operationalStatus} />
                           </div>
                           <p className="text-slate-600">
                             Distance:{" "}
@@ -1367,7 +1807,9 @@ export function AdminDashboard() {
                 <tbody className="divide-y divide-slate-100">
                   {analytics.recentAiAnalyses.map((a: any) => (
                     <tr key={a.id}>
-                      <td className="py-2.5 px-3 font-mono">{a.analysisType}</td>
+                      <td className="py-2.5 px-3 font-mono">
+                        {a.analysisType}
+                      </td>
                       <td className="py-2.5 px-3">
                         {a.category} • <PriorityBadge priority={a.priority} />
                       </td>
@@ -1396,7 +1838,8 @@ export function AdminDashboard() {
                   Operational Situation Report
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Export live PostgreSQL incident logs as CSV or print briefing.
+                  Export live PostgreSQL incident & rescue progress logs as CSV
+                  or print briefing.
                 </p>
               </div>
               <div className="flex gap-2">
@@ -1415,17 +1858,27 @@ export function AdminDashboard() {
               </div>
             </div>
 
-            <div className="grid sm:grid-cols-3 gap-4 text-xs">
+            <div className="grid sm:grid-cols-4 gap-4 text-xs">
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
                 <p className="text-slate-500">Total Logged Emergencies</p>
-                <p className="text-xl font-bold mt-1">{stats.totalEmergencies}</p>
+                <p className="text-xl font-bold mt-1">
+                  {stats.totalEmergencies}
+                </p>
+              </div>
+              <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200">
+                <p className="text-emerald-700">Total People Rescued</p>
+                <p className="text-xl font-bold text-emerald-700 mt-1">
+                  {stats.totalRescuedPeople} / {stats.totalAffectedPeople}
+                </p>
               </div>
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
-                <p className="text-slate-500">Resolution Rate</p>
+                <p className="text-slate-500">Completion Rate</p>
                 <p className="text-xl font-bold mt-1">
                   {stats.totalEmergencies > 0
                     ? Math.round(
-                        (stats.resolvedRequests / stats.totalEmergencies) * 100
+                        (stats.completedRescueOperations /
+                          stats.totalEmergencies) *
+                          100
                       )
                     : 0}
                   %
@@ -1450,10 +1903,8 @@ export function AdminDashboard() {
                   Demo Dataset Management
                 </h2>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Reset all hackathon demonstration records (10 emergencies, 5
-                  rescue teams, 5 volunteers, 5 shelters, resources, and sample
-                  assignments) without removing real user registrations or real
-                  SOS submissions.
+                  Reset all hackathon demonstration records without removing
+                  real user registrations or real SOS submissions.
                 </p>
                 <button
                   onClick={handleResetDemo}
@@ -1472,7 +1923,9 @@ export function AdminDashboard() {
                   <p className="flex items-center gap-2 text-slate-700">
                     <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                     Database Engine:{" "}
-                    <strong className="uppercase">{analytics.databaseMode}</strong>
+                    <strong className="uppercase">
+                      {analytics.databaseMode}
+                    </strong>
                   </p>
                   <p className="text-slate-700">
                     AI Text/Vision Provider:{" "}
@@ -1480,10 +1933,11 @@ export function AdminDashboard() {
                     {analytics.aiConfig.model})
                   </p>
                   <p className="text-slate-500 pt-1">
-                    Configure <code className="bg-slate-100 px-1">OPENAI_API_KEY</code>{" "}
-                    or <code className="bg-slate-100 px-1">GEMINI_API_KEY</code> in{" "}
-                    <code className="bg-slate-100 px-1">.env</code> to switch from
-                    rule-based fallback to external LLM/Vision APIs.
+                    Configure{" "}
+                    <code className="bg-slate-100 px-1">OPENAI_API_KEY</code> or{" "}
+                    <code className="bg-slate-100 px-1">GEMINI_API_KEY</code> in{" "}
+                    <code className="bg-slate-100 px-1">.env</code> to switch
+                    from rule-based fallback to external LLM/Vision APIs.
                   </p>
                 </div>
               )}

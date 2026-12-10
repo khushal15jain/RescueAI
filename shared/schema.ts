@@ -7,6 +7,7 @@ import {
   boolean,
   timestamp,
   index,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { relations } from "drizzle-orm";
 
@@ -43,12 +44,20 @@ export const emergencyRequests = pgTable(
       .notNull()
       .default("rule_based"),
     affectedPeople: integer("affected_people").notNull().default(1),
+    rescuedCount: integer("rescued_count").notNull().default(0),
+    injuredCount: integer("injured_count").notNull().default(0),
+    missingCount: integer("missing_count").notNull().default(0),
+    remainingCount: integer("remaining_count").notNull().default(1),
+    rescueProgressPct: integer("rescue_progress_pct").notNull().default(0),
+    reconciledByAdmin: boolean("reconciled_by_admin").notNull().default(false),
+    idempotencyKey: text("idempotency_key"),
+    version: integer("version").notNull().default(1),
     contactInfo: text("contact_info").notNull().default(""),
     latitude: doublePrecision("latitude").notNull(),
     longitude: doublePrecision("longitude").notNull(),
     address: text("address").notNull(),
     imageUrl: text("image_url"),
-    status: text("status").notNull().default("Submitted"),
+    status: text("status").notNull().default("REPORTED"),
     reportedAt: timestamp("reported_at").notNull().defaultNow(),
     isDemo: boolean("is_demo").notNull().default(false),
     createdAt: timestamp("created_at").notNull().defaultNow(),
@@ -59,6 +68,7 @@ export const emergencyRequests = pgTable(
     index("emergencies_status_idx").on(table.status),
     index("emergencies_priority_idx").on(table.priority),
     index("emergencies_category_idx").on(table.category),
+    uniqueIndex("emergencies_idempotency_idx").on(table.idempotencyKey),
   ]
 );
 
@@ -77,10 +87,14 @@ export const rescueTeams = pgTable(
     capacity: integer("capacity").notNull().default(10),
     skills: text("skills").notNull(),
     availability: text("availability").notNull().default("available"),
+    operationalStatus: text("operational_status").notNull().default("AVAILABLE"),
+    lastGpsUpdate: timestamp("last_gps_update"),
+    currentEmergencyId: integer("current_emergency_id"),
     isDemo: boolean("is_demo").notNull().default(false),
   },
   (table) => [
     index("rescue_teams_availability_idx").on(table.availability),
+    index("rescue_teams_op_status_idx").on(table.operationalStatus),
     index("rescue_teams_user_idx").on(table.userId),
   ]
 );
@@ -146,15 +160,100 @@ export const assignments = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     assignedAt: timestamp("assigned_at").notNull().defaultNow(),
-    status: text("status").notNull().default("Assigned"),
+    status: text("status").notNull().default("ASSIGNED"),
+    rescuedByTeam: integer("rescued_by_team").notNull().default(0),
+    injuredByTeam: integer("injured_by_team").notNull().default(0),
+    missingByTeam: integer("missing_by_team").notNull().default(0),
     notes: text("notes").notNull().default(""),
     isDemo: boolean("is_demo").notNull().default(false),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
   },
   (table) => [
     index("assignments_emergency_idx").on(table.emergencyId),
     index("assignments_team_idx").on(table.teamId),
     index("assignments_volunteer_idx").on(table.volunteerId),
   ]
+);
+
+export const rescueUpdates = pgTable(
+  "rescue_updates",
+  {
+    id: serial("id").primaryKey(),
+    emergencyId: integer("emergency_id")
+      .notNull()
+      .references(() => emergencyRequests.id, { onDelete: "cascade" }),
+    assignmentId: integer("assignment_id").references(() => assignments.id, {
+      onDelete: "set null",
+    }),
+    teamId: integer("team_id").references(() => rescueTeams.id, {
+      onDelete: "set null",
+    }),
+    updatedBy: integer("updated_by")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    newlyRescued: integer("newly_rescued").notNull().default(0),
+    newlyInjured: integer("newly_injured").notNull().default(0),
+    newlyMissing: integer("newly_missing").notNull().default(0),
+    teamStatus: text("team_status").notNull(),
+    notes: text("notes").notNull().default(""),
+    latitude: doublePrecision("latitude"),
+    longitude: doublePrecision("longitude"),
+    idempotencyKey: text("idempotency_key"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    index("rescue_updates_emergency_idx").on(table.emergencyId),
+    index("rescue_updates_team_idx").on(table.teamId),
+    uniqueIndex("rescue_updates_idempotency_idx").on(table.idempotencyKey),
+  ]
+);
+
+export const emergencyStatusHistory = pgTable(
+  "emergency_status_history",
+  {
+    id: serial("id").primaryKey(),
+    emergencyId: integer("emergency_id")
+      .notNull()
+      .references(() => emergencyRequests.id, { onDelete: "cascade" }),
+    previousStatus: text("previous_status"),
+    newStatus: text("new_status").notNull(),
+    changedBy: integer("changed_by").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    reason: text("reason").notNull().default(""),
+    isAdminOverride: boolean("is_admin_override").notNull().default(false),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => [index("status_history_emergency_idx").on(table.emergencyId)]
+);
+
+export const medicalOperations = pgTable(
+  "medical_operations",
+  {
+    id: serial("id").primaryKey(),
+    emergencyId: integer("emergency_id")
+      .notNull()
+      .references(() => emergencyRequests.id, { onDelete: "cascade" }),
+    injuredCount: integer("injured_count").notNull().default(0),
+    medicalUrgency: text("medical_urgency").notNull().default("MODERATE"),
+    ambulanceRequired: boolean("ambulance_required").notNull().default(false),
+    hospitalName: text("hospital_name").notNull().default(""),
+    hospitalAddress: text("hospital_address").notNull().default(""),
+    medicalStatus: text("medical_status").notNull().default("NONE"),
+    handoverConfirmed: boolean("handover_confirmed").notNull().default(false),
+    handoverConfirmedBy: integer("handover_confirmed_by").references(
+      () => users.id,
+      { onDelete: "set null" }
+    ),
+    handoverConfirmedAt: timestamp("handover_confirmed_at"),
+    notes: text("notes").notNull().default(""),
+    updatedBy: integer("updated_by").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex("medical_ops_emergency_idx").on(table.emergencyId)]
 );
 
 export const aiAnalysis = pgTable(
@@ -196,12 +295,14 @@ export const notifications = pgTable(
     ),
     message: text("message").notNull(),
     type: text("type").notNull().default("info"),
+    dedupeKey: text("dedupe_key"),
     isRead: boolean("is_read").notNull().default(false),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (table) => [
     index("notifications_user_idx").on(table.userId),
     index("notifications_read_idx").on(table.isRead),
+    index("notifications_dedupe_idx").on(table.dedupeKey),
   ]
 );
 
@@ -220,6 +321,8 @@ export const emergencyRelations = relations(
     }),
     assignments: many(assignments),
     aiAnalyses: many(aiAnalysis),
+    rescueUpdates: many(rescueUpdates),
+    statusHistory: many(emergencyStatusHistory),
   })
 );
 

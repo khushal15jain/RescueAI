@@ -65,6 +65,12 @@ export function SosPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
+  const [idempotencyKey, setIdempotencyKey] = useState(() =>
+    typeof crypto !== "undefined" && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `sos-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  );
+
   const [submittedResult, setSubmittedResult] = useState<{
     emergency: EmergencyRequest;
     aiAnalysis: any;
@@ -177,6 +183,7 @@ export function SosPage() {
       formData.append("longitude", longitude);
       formData.append("address", address);
       formData.append("reportedAt", reportedAt);
+      formData.append("idempotencyKey", idempotencyKey);
       if (imageFile) {
         formData.append("image", imageFile);
       }
@@ -191,6 +198,11 @@ export function SosPage() {
       });
 
       setSubmittedResult(data);
+      setIdempotencyKey(
+        typeof crypto !== "undefined" && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `sos-${Date.now()}-${Math.random().toString(36).slice(2)}`
+      );
       addToast({
         title: `SOS Submitted: ${data.emergency.emergencyCode}`,
         description: `Priority classified as ${data.emergency.priority}`,

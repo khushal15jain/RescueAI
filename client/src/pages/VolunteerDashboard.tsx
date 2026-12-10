@@ -11,6 +11,7 @@ import {
   StatusBadge,
   DemoBadge,
 } from "@/components/ui/Badges";
+import { isEmergencyClosedOrDone } from "@shared/constants";
 
 export function VolunteerDashboard() {
   const { user, volunteerProfile, refreshAuth, lastRealtimeTick, addToast } =
@@ -47,9 +48,7 @@ export function VolunteerDashboard() {
       ]);
       setAssignments(asgRes.assignments);
       setNearbyEmergencies(
-        emgRes.emergencies.filter(
-          (e) => e.status !== "Resolved" && e.status !== "Rejected"
-        )
+        emgRes.emergencies.filter((e) => !isEmergencyClosedOrDone(e.status))
       );
     } catch (err) {
       console.error(err);
@@ -126,8 +125,12 @@ export function VolunteerDashboard() {
 
   if (!user) return null;
 
-  const activeAsg = assignments.filter((a) => a.status !== "Completed");
-  const historyAsg = assignments.filter((a) => a.status === "Completed");
+  const activeAsg = assignments.filter(
+    (a) => a.status !== "RESCUE_COMPLETED" && a.status !== "CANCELLED"
+  );
+  const historyAsg = assignments.filter(
+    (a) => a.status === "RESCUE_COMPLETED"
+  );
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
@@ -257,7 +260,7 @@ export function VolunteerDashboard() {
                       Location: {a.emergency?.address} • Notes: {a.notes || "—"}
                     </p>
                     <div className="flex flex-wrap gap-2 pt-1">
-                      {["En Route", "On Site", "Completed"].map((st) => (
+                      {(["DISPATCHED", "ARRIVED", "RESCUE_COMPLETED"] as const).map((st) => (
                         <button
                           key={st}
                           onClick={() => updateAssignmentStatus(a.id, st)}
@@ -267,7 +270,7 @@ export function VolunteerDashboard() {
                               : "bg-white text-slate-700 border-slate-300 hover:bg-slate-100"
                           }`}
                         >
-                          Mark {st}
+                          Mark {st.replace(/_/g, " ")}
                         </button>
                       ))}
                     </div>

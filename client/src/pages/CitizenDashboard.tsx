@@ -8,8 +8,16 @@ import {
   CheckCircle2,
   User as UserIcon,
   Crosshair,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
-import { apiFetch, type EmergencyRequest, type Shelter } from "@/lib/api";
+import {
+  apiFetch,
+  type EmergencyRequest,
+  type Shelter,
+  type RescueUpdateRecord,
+  type MedicalOperationRecord,
+} from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { useRouter } from "@/lib/router";
 import {
@@ -19,20 +27,35 @@ import {
   ClassificationMethodBadge,
 } from "@/components/ui/Badges";
 
-const TRACKING_STEPS = [
-  "Submitted",
-  "Under Review",
-  "Assigned",
-  "Rescue in Progress",
-  "Resolved",
+const CITIZEN_TIMELINE_STEPS = [
+  { key: "REPORTED", label: "Received" },
+  { key: "UNDER_REVIEW", label: "Verified" },
+  { key: "TEAM_ASSIGNED", label: "Assigned" },
+  { key: "TEAM_DISPATCHED", label: "Dispatched" },
+  { key: "TEAM_ARRIVED", label: "Arrived" },
+  { key: "RESCUE_IN_PROGRESS", label: "In Progress" },
+  { key: "PARTIALLY_RESCUED", label: "Rescuing" },
+  { key: "RESCUE_COMPLETED", label: "Completed" },
+  { key: "INCIDENT_CLOSED", label: "Closed" },
 ];
 
 export function CitizenDashboard() {
-  const { user, lastRealtimeTick, addToast } = useAuth();
+  const {
+    user,
+    lastRealtimeTick,
+    subscribeEmergency,
+    unsubscribeEmergency,
+    addToast,
+  } = useAuth();
   const { navigate } = useRouter();
   const [requests, setRequests] = useState<EmergencyRequest[]>([]);
   const [shelters, setShelters] = useState<Shelter[]>([]);
   const [loading, setLoading] = useState(true);
+  const [expandedId, setExpandedId] = useState<number | null>(null);
+  const [detailData, setDetailData] = useState<{
+    rescueUpdates: RescueUpdateRecord[];
+    medicalOperation: MedicalOperationRecord | null;
+  } | null>(null);
 
   const loadData = useCallback(async () => {
     try {
@@ -54,6 +77,30 @@ export function CitizenDashboard() {
   useEffect(() => {
     if (user) loadData();
   }, [user, loadData, lastRealtimeTick]);
+
+  // Subscribe to emergency-specific WebSocket updates
+  useEffect(() => {
+    const ids = requests.map((r) => r.id);
+    for (const id of ids) subscribeEmergency(id);
+    return () => {
+      for (const id of ids) unsubscribeEmergency(id);
+    };
+  }, [requests, subscribeEmergency, unsubscribeEmergency]);
+
+  useEffect(() => {
+    if (!expandedId) return;
+    apiFetch<{
+      rescueUpdates: RescueUpdateRecord[];
+      medicalOperation: MedicalOperationRecord | null;
+    }>(`/api/emergencies/${expandedId}`)
+      .then((res) =>
+        setDetailData({
+          rescueUpdates: res.rescueUpdates || [],
+          medicalOperation: res.medicalOperation || null,
+        })
+      )
+      .catch(() => {});
+  }, [expandedId, lastRealtimeTick]);
 
   const sortSheltersByGps = () => {
     if (!navigator.geolocation) return;
@@ -79,12 +126,11 @@ export function CitizenDashboard() {
 
   if (!user) return null;
 
-  const activeRequests = requests.filter(
-    (r) => r.status !== "Resolved" && r.status !== "Rejected"
-  );
-  const historyRequests = requests.filter(
-    (r) => r.status === "Resolved" || r.status === "Rejected"
-  );
+  const isClosed = (s: string) =>
+    s === "RESCUE_COMPLETED" || s === "INCIDENT_CLOSED" || s === "REJECTED";
+
+  const activeRequests = requests.filter((r) => !isClosed(r.status));
+  const historyRequests = requests.filter((r) => isClosed(r.status));
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
@@ -92,14 +138,15 @@ export function CitizenDashboard() {
       <div className="bg-[#0B192C] text-white rounded-2xl p-6 sm:p-8 flex flex-col md:flex-row md:items-center justify-between gap-6 shadow-md">
         <div className="space-y-1.5">
           <p className="text-xs font-bold uppercase tracking-wider text-cyan-400">
-            Citizen Emergency Portal
+            Citizen Emergency Tracking Portal
           </p>
           <h1 className="text-2xl sm:text-3xl font-bold">
             Welcome, {user.name}
           </h1>
           <p className="text-sm text-slate-300 max-w-xl">
-            Submit an SOS request, track rescue progress in real time, locate
-            nearest shelters, or ask our English/Telugu AI Assistant for help.
+            Submit an SOS request, monitor live rescue progress and counts in
+            real time, locate nearest shelters, or ask our English/Telugu AI
+            Assistant for help.
           </p>
         </div>
 
@@ -121,7 +168,7 @@ export function CitizenDashboard() {
         </div>
       </div>
 
-      {/* Active Requests with Tracking Timeline */}
+      {/* Active Requests with Live Rescue Timeline */}
       <div className="grid lg:grid-cols-12 gap-6">
         <div className="lg:col-span-8 space-y-6">
           <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
@@ -156,7 +203,11 @@ export function CitizenDashboard() {
             ) : (
               <div className="space-y-4">
                 {activeRequests.map((req) => {
-                  const stepIdx = TRACKING_STEPS.indexOf(req.status);
+                  const stepIdx = CITIZEN_TIMELINE_STEPS.findIndex(
+                    (s) => s.key === req.status
+                  );
+                  const isExpanded = expandedId === req.id;
+
                   return (
                     <div
                       key={req.id}
@@ -182,16 +233,46 @@ export function CitizenDashboard() {
                         {req.description}
                       </p>
 
+                      {/* Live Rescued / Remaining Progress Bar */}
+                      <div className="bg-white p-3 rounded-xl border border-slate-200 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-bold text-slate-800">
+                            Rescue Progress: {req.rescueProgressPct}%
+                          </span>
+                          <div className="flex flex-wrap gap-3 text-[11px]">
+                            <span>
+                              Affected: <strong>{req.affectedPeople}</strong>
+                            </span>
+                            <span className="text-emerald-700">
+                              Rescued: <strong>{req.rescuedCount}</strong>
+                            </span>
+                            <span className="text-amber-700">
+                              Remaining: <strong>{req.remainingCount}</strong>
+                            </span>
+                            {req.injuredCount > 0 && (
+                              <span className="text-orange-700">
+                                Injured: <strong>{req.injuredCount}</strong>
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-emerald-600 transition-all duration-300"
+                            style={{ width: `${req.rescueProgressPct}%` }}
+                          />
+                        </div>
+                      </div>
+
                       <div className="flex flex-wrap gap-4 text-xs text-slate-600">
                         <span>
                           <strong>Location:</strong> {req.address}
                         </span>
                         <span>
-                          <strong>Affected:</strong> {req.affectedPeople}
-                        </span>
-                        <span>
-                          <strong>Assigned Team:</strong>{" "}
-                          {req.assignedTeamName || "Awaiting assignment"}
+                          <strong>Assigned Teams:</strong>{" "}
+                          {req.assignedTeamNames && req.assignedTeamNames.length > 0
+                            ? req.assignedTeamNames.join(", ")
+                            : req.assignedTeamName || "Awaiting assignment"}
                         </span>
                       </div>
 
@@ -206,11 +287,11 @@ export function CitizenDashboard() {
                         </div>
                       )}
 
-                      {/* Status Progress Bar */}
-                      <div className="pt-2">
-                        <div className="grid grid-cols-5 gap-1">
-                          {TRACKING_STEPS.map((step, idx) => (
-                            <div key={step} className="space-y-1">
+                      {/* 9-Step Live Timeline */}
+                      <div className="pt-2 overflow-x-auto">
+                        <div className="grid grid-cols-9 gap-1 min-w-[560px]">
+                          {CITIZEN_TIMELINE_STEPS.map((step, idx) => (
+                            <div key={step.key} className="space-y-1">
                               <div
                                 className={`h-1.5 rounded-full ${
                                   idx <= stepIdx
@@ -219,17 +300,82 @@ export function CitizenDashboard() {
                                 }`}
                               />
                               <p
-                                className={`text-[10px] truncate ${
+                                className={`text-[9px] truncate ${
                                   idx <= stepIdx
                                     ? "font-semibold text-slate-800"
                                     : "text-slate-400"
                                 }`}
                               >
-                                {step}
+                                {step.label}
                               </p>
                             </div>
                           ))}
                         </div>
+                      </div>
+
+                      {/* Live Rescue Feed Toggle */}
+                      <div className="pt-1">
+                        <button
+                          onClick={() =>
+                            setExpandedId(isExpanded ? null : req.id)
+                          }
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
+                        >
+                          {isExpanded ? (
+                            <>
+                              Hide Live Rescue Log{" "}
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            </>
+                          ) : (
+                            <>
+                              View Live Rescue Log{" "}
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            </>
+                          )}
+                        </button>
+
+                        {isExpanded && detailData && (
+                          <div className="mt-2 p-3 rounded-xl bg-white border border-slate-200 space-y-2 text-xs">
+                            {detailData.medicalOperation && (
+                              <div className="p-2 rounded-lg bg-orange-50 border border-orange-200 text-orange-900">
+                                <strong>Medical Coordination:</strong>{" "}
+                                {detailData.medicalOperation.medicalStatus.replace(
+                                  /_/g,
+                                  " "
+                                )}
+                                {detailData.medicalOperation.hospitalName
+                                  ? ` • Hospital: ${detailData.medicalOperation.hospitalName}`
+                                  : ""}
+                                {detailData.medicalOperation.handoverConfirmed
+                                  ? " • Handover Confirmed ✓"
+                                  : ""}
+                              </div>
+                            )}
+                            {detailData.rescueUpdates.length === 0 ? (
+                              <p className="text-slate-500">
+                                No field progress updates recorded yet.
+                              </p>
+                            ) : (
+                              detailData.rescueUpdates.map((u) => (
+                                <div
+                                  key={u.id}
+                                  className="p-2 rounded bg-slate-50 border border-slate-100 flex justify-between gap-2"
+                                >
+                                  <span>
+                                    <strong>{u.teamName}</strong>:{" "}
+                                    {u.newlyRescued > 0 &&
+                                      `+${u.newlyRescued} rescued • `}
+                                    {u.teamStatus.replace(/_/g, " ")}
+                                    {u.notes ? ` — "${u.notes}"` : ""}
+                                  </span>
+                                  <span className="text-[10px] text-slate-400 shrink-0">
+                                    {new Date(u.createdAt).toLocaleTimeString()}
+                                  </span>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
@@ -254,6 +400,7 @@ export function CitizenDashboard() {
                     <tr>
                       <th className="py-2.5 px-3">ID</th>
                       <th className="py-2.5 px-3">Category</th>
+                      <th className="py-2.5 px-3">Rescued</th>
                       <th className="py-2.5 px-3">Priority</th>
                       <th className="py-2.5 px-3">Status</th>
                       <th className="py-2.5 px-3">Date</th>
@@ -266,6 +413,9 @@ export function CitizenDashboard() {
                           {h.emergencyCode}
                         </td>
                         <td className="py-2.5 px-3">{h.category}</td>
+                        <td className="py-2.5 px-3 font-semibold text-emerald-700">
+                          {h.rescuedCount} / {h.affectedPeople}
+                        </td>
                         <td className="py-2.5 px-3">
                           <PriorityBadge priority={h.priority} />
                         </td>

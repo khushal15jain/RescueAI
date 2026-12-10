@@ -29,29 +29,59 @@ router.get("/statistics", async (_req, res) => {
         db.select().from(resources),
       ]);
 
+    const isDone = (s: string) =>
+      s === "RESCUE_COMPLETED" || s === "INCIDENT_CLOSED" || s === "REJECTED";
+
     const totalEmergencies = allEmergencies.length;
+    const activeEmergencies = allEmergencies.filter((e) => !isDone(e.status)).length;
     const criticalEmergencies = allEmergencies.filter(
-      (e) => e.priority === "Critical" && e.status !== "Resolved" && e.status !== "Rejected"
+      (e) => e.priority === "Critical" && !isDone(e.status)
     ).length;
     const highPriorityEmergencies = allEmergencies.filter(
-      (e) => e.priority === "High" && e.status !== "Resolved" && e.status !== "Rejected"
+      (e) => e.priority === "High" && !isDone(e.status)
+    ).length;
+
+    const totalAffectedPeople = allEmergencies.reduce(
+      (sum, e) => sum + (e.affectedPeople || 0),
+      0
+    );
+    const totalRescuedPeople = allEmergencies.reduce(
+      (sum, e) => sum + (e.rescuedCount || 0),
+      0
+    );
+    const totalRemainingPeople = allEmergencies.reduce(
+      (sum, e) => sum + (e.remainingCount || 0),
+      0
+    );
+    const totalInjuredPeople = allEmergencies.reduce(
+      (sum, e) => sum + (e.injuredCount || 0),
+      0
+    );
+    const totalMissingPeople = allEmergencies.reduce(
+      (sum, e) => sum + (e.missingCount || 0),
+      0
+    );
+
+    const availableRescueTeams = allTeams.filter(
+      (t) => t.operationalStatus === "AVAILABLE" && t.availability === "available"
+    ).length;
+    const dispatchedRescueTeams = allTeams.filter(
+      (t) =>
+        t.operationalStatus !== "AVAILABLE" && t.availability === "deployed"
     ).length;
     const activeRescueTeams = allTeams.filter(
       (t) => t.availability === "available" || t.availability === "deployed"
     ).length;
+
     const availableVolunteers = allVolunteers.filter(
       (v) => v.availability === "available"
     ).length;
-    const resolvedRequests = allEmergencies.filter(
-      (e) => e.status === "Resolved"
+
+    const completedRescueOperations = allEmergencies.filter(
+      (e) => e.status === "RESCUE_COMPLETED" || e.status === "INCIDENT_CLOSED"
     ).length;
-    const pendingRequests = allEmergencies.filter(
-      (e) =>
-        e.status === "Submitted" ||
-        e.status === "Under Review" ||
-        e.status === "Assigned" ||
-        e.status === "Rescue in Progress"
-    ).length;
+    const resolvedRequests = completedRescueOperations;
+    const pendingRequests = activeEmergencies;
 
     const realSubmissionsCount = allEmergencies.filter((e) => !e.isDemo).length;
     const demoSubmissionsCount = allEmergencies.filter((e) => e.isDemo).length;
@@ -59,12 +89,21 @@ router.get("/statistics", async (_req, res) => {
     return res.json({
       statistics: {
         totalEmergencies,
+        activeEmergencies,
         criticalEmergencies,
         highPriorityEmergencies,
+        totalAffectedPeople,
+        totalRescuedPeople,
+        totalRemainingPeople,
+        totalInjuredPeople,
+        totalMissingPeople,
+        availableRescueTeams,
+        dispatchedRescueTeams,
         activeRescueTeams,
         totalRescueTeams: allTeams.length,
         availableVolunteers,
         totalVolunteers: allVolunteers.length,
+        completedRescueOperations,
         resolvedRequests,
         pendingRequests,
         totalShelters: allShelters.length,

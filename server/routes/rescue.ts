@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "../db";
 import {
@@ -9,18 +9,28 @@ import {
   resources,
   assignments,
   emergencyRequests,
+  emergencyStatusHistory,
   users,
-  notifications,
+  rescueUpdates,
 } from "@shared/schema";
 import {
   ASSIGNMENT_STATUSES,
   RESOURCE_AVAILABILITY,
   TEAM_AVAILABILITY,
+  TEAM_OPERATIONAL_STATUSES,
+  TEAM_TRANSITIONS,
   VOLUNTEER_AVAILABILITY,
+  WS_EVENTS,
+  type TeamOperationalStatus,
 } from "@shared/constants";
 import { requireAuth, requireRole, optionalAuth } from "../middleware/auth";
 import { haversineDistanceKm } from "../utils/geo";
 import { broadcastEvent } from "../services/realtime";
+import {
+  HttpError,
+  insertNotificationSafe,
+  sanitizeEmergencyForPublic,
+} from "../services/rescueService";
 
 const router = Router();
 
@@ -29,6 +39,12 @@ router.get("/rescue-teams", optionalAuth, async (req, res) => {
   try {
     const db = await getDb();
     const teams = await db.select().from(rescueTeams);
+    const isAdmin = req.user?.role === "admin";
+    const sanitizeTeam = (t: typeof teams[number]) =>
+      isAdmin || (req.user && t.userId === req.user.id)
+        ? t
+        : { ...t, contact: "" };
+
     const emergencyId = req.query.emergencyId
       ? Number(req.query.emergencyId)
       : null;
@@ -51,16 +67,23 @@ router.get("/rescue-teams", optionalAuth, async (req, res) => {
             const skillMatch = t.skills
               .toLowerCase()
               .includes(emg.category.toLowerCase());
-            const capacityOk = t.capacity >= emg.affectedPeople;
+            const capacityOk = t.capacity >= emg.remainingCount;
             let score = 100 - Math.min(distanceKm * 4, 60);
-            if (t.availability === "available") score += 25;
-            else if (t.availability === "deployed") score -= 20;
-            else score -= 60;
+            if (
+              t.operationalStatus === "AVAILABLE" &&
+              t.availability === "available"
+            ) {
+              score += 25;
+            } else if (t.availability === "deployed") {
+              score -= 20;
+            } else {
+              score -= 60;
+            }
             if (skillMatch) score += 20;
             if (capacityOk) score += 10;
 
             return {
-              ...t,
+              ...sanitizeTeam(t),
               distanceKm,
               skillMatch,
               capacityOk,
@@ -73,7 +96,7 @@ router.get("/rescue-teams", optionalAuth, async (req, res) => {
       }
     }
 
-    return res.json({ rescueTeams: teams });
+    return res.json({ rescueTeams: teams.map(sanitizeTeam) });
   } catch (err) {
     console.error("[RESCUE TEAMS GET ERROR]", err);
     return res.status(500).json({ error: "Failed to load rescue teams." });
@@ -106,7 +129,12 @@ router.post(
       const db = await getDb();
       const [created] = await db
         .insert(rescueTeams)
-        .values({ ...parsed.data, isDemo: false })
+        .values({
+          ...parsed.data,
+          operationalStatus:
+            parsed.data.availability === "available" ? "AVAILABLE" : "ASSIGNED",
+          isDemo: false,
+        })
         .returning();
 
       return res.status(201).json({ rescueTeam: created });
@@ -124,7 +152,10 @@ router.patch(
   async (req, res) => {
     try {
       const id = Number(req.params.id);
-      const schema = z.object({ availability: z.enum(TEAM_AVAILABILITY) });
+      const schema = z.object({
+        availability: z.enum(TEAM_AVAILABILITY),
+        operationalStatus: z.enum(TEAM_OPERATIONAL_STATUSES).optional(),
+      });
       const parsed = schema.safeParse(req.body);
       if (!Number.isInteger(id) || !parsed.success) {
         return res.status(400).json({ error: "Invalid availability update." });
@@ -145,17 +176,84 @@ router.patch(
           .json({ error: "You can only update your own team availability." });
       }
 
+      const nextOp =
+        parsed.data.operationalStatus ||
+        (parsed.data.availability === "available"
+          ? "AVAILABLE"
+          : team.operationalStatus);
+
       const [updated] = await db
         .update(rescueTeams)
-        .set({ availability: parsed.data.availability })
+        .set({
+          availability: parsed.data.availability,
+          operationalStatus: nextOp,
+          currentEmergencyId:
+            nextOp === "AVAILABLE" ? null : team.currentEmergencyId,
+        })
         .where(eq(rescueTeams.id, id))
         .returning();
 
-      broadcastEvent("team:updated", { rescueTeam: updated });
+      broadcastEvent(WS_EVENTS.TEAM_STATUS_UPDATED, { team: updated });
       return res.json({ rescueTeam: updated });
     } catch (err) {
       console.error("[TEAM AVAILABILITY ERROR]", err);
       return res.status(500).json({ error: "Failed to update team status." });
+    }
+  }
+);
+
+router.patch(
+  "/rescue-teams/:id/location",
+  requireAuth,
+  requireRole("admin", "rescue_team"),
+  async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const schema = z.object({
+        latitude: z.coerce.number().min(-90).max(90),
+        longitude: z.coerce.number().min(-180).max(180),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!Number.isInteger(id) || !parsed.success) {
+        return res.status(400).json({ error: "Invalid GPS coordinates." });
+      }
+
+      const db = await getDb();
+      const [team] = await db
+        .select()
+        .from(rescueTeams)
+        .where(eq(rescueTeams.id, id));
+      if (!team) {
+        return res.status(404).json({ error: "Rescue team not found." });
+      }
+      if (req.user!.role === "rescue_team" && team.userId !== req.user!.id) {
+        return res
+          .status(403)
+          .json({ error: "You can only update your own team GPS location." });
+      }
+
+      const [updated] = await db
+        .update(rescueTeams)
+        .set({
+          latitude: parsed.data.latitude,
+          longitude: parsed.data.longitude,
+          lastGpsUpdate: new Date(),
+        })
+        .where(eq(rescueTeams.id, id))
+        .returning();
+
+      broadcastEvent(WS_EVENTS.TEAM_LOCATION_UPDATED, {
+        teamId: updated.id,
+        teamName: updated.teamName,
+        latitude: updated.latitude,
+        longitude: updated.longitude,
+        lastGpsUpdate: updated.lastGpsUpdate,
+      });
+
+      return res.json({ rescueTeam: updated });
+    } catch (err) {
+      console.error("[TEAM LOCATION ERROR]", err);
+      return res.status(500).json({ error: "Failed to update team location." });
     }
   }
 );
@@ -264,6 +362,7 @@ router.post(
         teamId: z.coerce.number().int().positive().nullable().optional(),
         volunteerId: z.coerce.number().int().positive().nullable().optional(),
         notes: z.string().trim().max(500).optional(),
+        allowConcurrent: z.boolean().optional(),
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success || (!parsed.data.teamId && !parsed.data.volunteerId)) {
@@ -274,105 +373,180 @@ router.post(
       }
 
       const db = await getDb();
-      const [emergency] = await db
-        .select()
-        .from(emergencyRequests)
-        .where(eq(emergencyRequests.id, parsed.data.emergencyId));
-      if (!emergency) {
-        return res.status(404).json({ error: "Emergency request not found." });
-      }
-
-      let team = null;
-      if (parsed.data.teamId) {
-        [team] = await db
+      const txResult = await db.transaction(async (tx) => {
+        const [emergency] = await tx
           .select()
-          .from(rescueTeams)
-          .where(eq(rescueTeams.id, parsed.data.teamId));
-        if (!team) {
-          return res.status(404).json({ error: "Rescue team not found." });
+          .from(emergencyRequests)
+          .where(eq(emergencyRequests.id, parsed.data.emergencyId));
+        if (!emergency) {
+          throw new HttpError(404, "Emergency request not found.");
         }
-      }
-
-      let volunteer = null;
-      if (parsed.data.volunteerId) {
-        [volunteer] = await db
-          .select()
-          .from(volunteers)
-          .where(eq(volunteers.id, parsed.data.volunteerId));
-        if (!volunteer) {
-          return res.status(404).json({ error: "Volunteer not found." });
+        if (
+          emergency.status === "INCIDENT_CLOSED" ||
+          emergency.status === "REJECTED"
+        ) {
+          throw new HttpError(
+            400,
+            `Cannot assign teams to a ${emergency.status} emergency.`
+          );
         }
-      }
 
-      const [created] = await db
-        .insert(assignments)
-        .values({
-          emergencyId: emergency.id,
-          teamId: team?.id ?? null,
-          volunteerId: volunteer?.id ?? null,
-          assignedBy: req.user!.id,
-          status: "Assigned",
-          notes: parsed.data.notes || "",
-          isDemo: emergency.isDemo,
-        })
-        .returning();
+        let team: typeof rescueTeams.$inferSelect | null = null;
+        if (parsed.data.teamId) {
+          const [t] = await tx
+            .select()
+            .from(rescueTeams)
+            .where(eq(rescueTeams.id, parsed.data.teamId));
+          if (!t) throw new HttpError(404, "Rescue team not found.");
+          team = t;
 
-      await db
-        .update(emergencyRequests)
-        .set({ status: "Assigned", updatedAt: new Date() })
-        .where(eq(emergencyRequests.id, emergency.id));
+          // Prevent duplicate active assignment of the same team to the same emergency
+          const existingSame = await tx
+            .select()
+            .from(assignments)
+            .where(
+              and(
+                eq(assignments.emergencyId, emergency.id),
+                eq(assignments.teamId, t.id),
+                ne(assignments.status, "CANCELLED"),
+                ne(assignments.status, "RESCUE_COMPLETED")
+              )
+            );
+          if (existingSame.length > 0) {
+            throw new HttpError(
+              409,
+              `${t.teamName} is already actively assigned to ${emergency.emergencyCode}.`
+            );
+          }
 
-      if (team) {
-        await db
-          .update(rescueTeams)
-          .set({ availability: "deployed" })
-          .where(eq(rescueTeams.id, team.id));
-      }
-      if (volunteer) {
-        await db
-          .update(volunteers)
-          .set({ availability: "assigned" })
-          .where(eq(volunteers.id, volunteer.id));
-      }
+          // Prevent conflicting active assignment on another emergency unless explicitly permitted
+          if (
+            !parsed.data.allowConcurrent &&
+            t.operationalStatus !== "AVAILABLE" &&
+            t.currentEmergencyId !== null &&
+            t.currentEmergencyId !== emergency.id
+          ) {
+            throw new HttpError(
+              409,
+              `${t.teamName} is currently busy (${t.operationalStatus}). Release the team or enable concurrent assignment.`
+            );
+          }
+        }
 
-      // Notify Citizen, Rescue Team, and Volunteer
-      const notifValues = [
-        {
+        let volunteer: typeof volunteers.$inferSelect | null = null;
+        if (parsed.data.volunteerId) {
+          const [v] = await tx
+            .select()
+            .from(volunteers)
+            .where(eq(volunteers.id, parsed.data.volunteerId));
+          if (!v) throw new HttpError(404, "Volunteer not found.");
+          volunteer = v;
+        }
+
+        const [created] = await tx
+          .insert(assignments)
+          .values({
+            emergencyId: emergency.id,
+            teamId: team?.id ?? null,
+            volunteerId: volunteer?.id ?? null,
+            assignedBy: req.user!.id,
+            status: "ASSIGNED",
+            notes: parsed.data.notes || "",
+            isDemo: emergency.isDemo,
+          })
+          .returning();
+
+        // Advance emergency to TEAM_ASSIGNED only if still REPORTED / UNDER_REVIEW
+        let updatedEmergency = emergency;
+        if (
+          emergency.status === "REPORTED" ||
+          emergency.status === "UNDER_REVIEW"
+        ) {
+          const [emgUpd] = await tx
+            .update(emergencyRequests)
+            .set({ status: "TEAM_ASSIGNED", updatedAt: new Date() })
+            .where(eq(emergencyRequests.id, emergency.id))
+            .returning();
+          updatedEmergency = emgUpd;
+
+          await tx.insert(emergencyStatusHistory).values({
+            emergencyId: emergency.id,
+            previousStatus: emergency.status,
+            newStatus: "TEAM_ASSIGNED",
+            changedBy: req.user!.id,
+            reason: `Assigned ${team ? team.teamName : "Volunteer"} by ${req.user!.name}`,
+            isAdminOverride: false,
+          });
+        }
+
+        let updatedTeam = team;
+        if (team) {
+          const [tUpd] = await tx
+            .update(rescueTeams)
+            .set({
+              availability: "deployed",
+              operationalStatus: "ASSIGNED",
+              currentEmergencyId: emergency.id,
+            })
+            .where(eq(rescueTeams.id, team.id))
+            .returning();
+          updatedTeam = tUpd;
+        }
+        if (volunteer) {
+          await tx
+            .update(volunteers)
+            .set({ availability: "assigned" })
+            .where(eq(volunteers.id, volunteer.id));
+        }
+
+        await insertNotificationSafe(tx, {
           userId: emergency.userId,
           emergencyId: emergency.id,
-          message: `Rescue response assigned for ${emergency.emergencyCode}: ${team ? team.teamName : "Volunteer support"} is coordinating response.`,
+          message: `Rescue team assigned to ${emergency.emergencyCode}: ${team ? team.teamName : "Volunteer support"}.`,
           type: "assignment",
-          isRead: false,
-        },
-      ];
-      if (team?.userId) {
-        notifValues.push({
-          userId: team.userId,
-          emergencyId: emergency.id,
-          message: `Mission assigned: ${emergency.emergencyCode} (${emergency.priority} ${emergency.category}) at ${emergency.address}.`,
-          type: "assignment",
-          isRead: false,
+          dedupeKey: `asg-${created.id}-citizen`,
         });
-      }
-      if (volunteer?.userId) {
-        notifValues.push({
-          userId: volunteer.userId,
-          emergencyId: emergency.id,
-          message: `Volunteer assignment: ${emergency.emergencyCode} (${emergency.category}) at ${emergency.address}.`,
-          type: "assignment",
-          isRead: false,
-        });
-      }
-      await db.insert(notifications).values(notifValues);
+        if (team?.userId) {
+          await insertNotificationSafe(tx, {
+            userId: team.userId,
+            emergencyId: emergency.id,
+            message: `Mission assigned: ${emergency.emergencyCode} (${emergency.priority} ${emergency.category}) at ${emergency.address}.`,
+            type: "assignment",
+            dedupeKey: `asg-${created.id}-team`,
+          });
+        }
+        if (volunteer?.userId) {
+          await insertNotificationSafe(tx, {
+            userId: volunteer.userId,
+            emergencyId: emergency.id,
+            message: `Volunteer assignment: ${emergency.emergencyCode} (${emergency.category}) at ${emergency.address}.`,
+            type: "assignment",
+            dedupeKey: `asg-${created.id}-vol`,
+          });
+        }
 
-      broadcastEvent("assignment:created", {
-        assignment: created,
-        emergencyId: emergency.id,
-        teamName: team?.teamName || null,
+        return { created, updatedEmergency, updatedTeam, team };
       });
 
-      return res.status(201).json({ assignment: created });
+      broadcastEvent(WS_EVENTS.TEAM_ASSIGNED, {
+        assignment: txResult.created,
+        emergencyId: txResult.updatedEmergency.id,
+        emergency: sanitizeEmergencyForPublic(txResult.updatedEmergency),
+        teamName: txResult.team?.teamName || null,
+      });
+
+      if (txResult.updatedTeam) {
+        broadcastEvent(WS_EVENTS.TEAM_STATUS_UPDATED, {
+          team: txResult.updatedTeam,
+          emergencyId: txResult.updatedEmergency.id,
+        });
+      }
+
+      return res.status(201).json({ assignment: txResult.created });
     } catch (err) {
+      if (err instanceof HttpError) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
       console.error("[ASSIGNMENT CREATE ERROR]", err);
       return res.status(500).json({ error: "Failed to assign rescue resource." });
     }
@@ -382,24 +556,31 @@ router.post(
 router.get("/assignments", requireAuth, async (req, res) => {
   try {
     const db = await getDb();
-    const allAssignments = await db
-      .select()
-      .from(assignments)
-      .orderBy(desc(assignments.assignedAt));
-    const allEmergencies = await db.select().from(emergencyRequests);
-    const allTeams = await db.select().from(rescueTeams);
-    const allVolunteers = await db
-      .select({
-        id: volunteers.id,
-        userId: volunteers.userId,
-        name: users.name,
-      })
-      .from(volunteers)
-      .innerJoin(users, eq(volunteers.userId, users.id));
+    const [allAssignments, allEmergencies, allTeams, allUpdates, allVolunteers] =
+      await Promise.all([
+        db.select().from(assignments).orderBy(desc(assignments.assignedAt)),
+        db.select().from(emergencyRequests),
+        db.select().from(rescueTeams),
+        db.select().from(rescueUpdates).orderBy(desc(rescueUpdates.createdAt)),
+        db
+          .select({
+            id: volunteers.id,
+            userId: volunteers.userId,
+            name: users.name,
+          })
+          .from(volunteers)
+          .innerJoin(users, eq(volunteers.userId, users.id)),
+      ]);
 
     const emgMap = new Map(allEmergencies.map((e) => [e.id, e]));
     const teamMap = new Map(allTeams.map((t) => [t.id, t]));
     const volMap = new Map(allVolunteers.map((v) => [v.id, v]));
+    const updatesByEmergency = new Map<number, typeof allUpdates>();
+    for (const u of allUpdates) {
+      const arr = updatesByEmergency.get(u.emergencyId) || [];
+      arr.push(u);
+      updatesByEmergency.set(u.emergencyId, arr);
+    }
 
     let filtered = allAssignments;
     if (req.user!.role === "rescue_team") {
@@ -424,6 +605,7 @@ router.get("/assignments", requireAuth, async (req, res) => {
       emergency: emgMap.get(a.emergencyId) || null,
       team: a.teamId ? teamMap.get(a.teamId) || null : null,
       volunteer: a.volunteerId ? volMap.get(a.volunteerId) || null : null,
+      rescueUpdates: (updatesByEmergency.get(a.emergencyId) || []).slice(0, 15),
     }));
 
     return res.json({ assignments: enriched });
@@ -447,90 +629,176 @@ router.patch(
       }
 
       const db = await getDb();
-      const [asg] = await db
-        .select()
-        .from(assignments)
-        .where(eq(assignments.id, id));
-      if (!asg) {
-        return res.status(404).json({ error: "Assignment not found." });
-      }
-
-      if (req.user!.role === "rescue_team") {
-        const [myTeam] = await db
+      const txOut = await db.transaction(async (tx) => {
+        const [asg] = await tx
           .select()
-          .from(rescueTeams)
-          .where(eq(rescueTeams.userId, req.user!.id));
-        if (!myTeam || asg.teamId !== myTeam.id) {
-          return res.status(403).json({ error: "Not authorized for this assignment." });
+          .from(assignments)
+          .where(eq(assignments.id, id));
+        if (!asg) throw new HttpError(404, "Assignment not found.");
+
+        if (req.user!.role === "rescue_team") {
+          const [myTeam] = await tx
+            .select()
+            .from(rescueTeams)
+            .where(eq(rescueTeams.userId, req.user!.id));
+          if (!myTeam || asg.teamId !== myTeam.id) {
+            throw new HttpError(403, "Not authorized for this assignment.");
+          }
+        } else if (req.user!.role === "volunteer") {
+          const [myVol] = await tx
+            .select()
+            .from(volunteers)
+            .where(eq(volunteers.userId, req.user!.id));
+          if (!myVol || asg.volunteerId !== myVol.id) {
+            throw new HttpError(403, "Not authorized for this assignment.");
+          }
         }
-      } else if (req.user!.role === "volunteer") {
-        const [myVol] = await db
-          .select()
-          .from(volunteers)
-          .where(eq(volunteers.userId, req.user!.id));
-        if (!myVol || asg.volunteerId !== myVol.id) {
-          return res.status(403).json({ error: "Not authorized for this assignment." });
-        }
-      }
 
-      const [updated] = await db
-        .update(assignments)
-        .set({ status: parsed.data.status })
-        .where(eq(assignments.id, id))
-        .returning();
-
-      // Sync emergency status cleanly
-      const [emergency] = await db
-        .select()
-        .from(emergencyRequests)
-        .where(eq(emergencyRequests.id, asg.emergencyId));
-
-      if (emergency) {
-        let nextEmgStatus = emergency.status;
+        const currentOp = asg.status as TeamOperationalStatus;
+        const allowed = TEAM_TRANSITIONS[currentOp] || [];
         if (
-          parsed.data.status === "En Route" ||
-          parsed.data.status === "On Site"
+          req.user!.role !== "admin" &&
+          parsed.data.status !== "CANCELLED" &&
+          parsed.data.status !== asg.status &&
+          !allowed.includes(parsed.data.status as TeamOperationalStatus)
         ) {
-          nextEmgStatus = "Rescue in Progress";
-        } else if (parsed.data.status === "Completed") {
-          nextEmgStatus = "Resolved";
-          if (asg.teamId) {
-            await db
-              .update(rescueTeams)
-              .set({ availability: "available" })
-              .where(eq(rescueTeams.id, asg.teamId));
+          throw new HttpError(
+            400,
+            `Invalid assignment status transition from ${asg.status} to ${parsed.data.status}.`
+          );
+        }
+
+        const [updated] = await tx
+          .update(assignments)
+          .set({ status: parsed.data.status, updatedAt: new Date() })
+          .where(eq(assignments.id, id))
+          .returning();
+
+        let updatedTeam: typeof rescueTeams.$inferSelect | null = null;
+        if (asg.teamId) {
+          const nextAvailability =
+            parsed.data.status === "CANCELLED" ||
+            parsed.data.status === "RETURNING"
+              ? "available"
+              : "deployed";
+          const nextOpStatus =
+            parsed.data.status === "CANCELLED" ? "AVAILABLE" : parsed.data.status;
+          const [tUpd] = await tx
+            .update(rescueTeams)
+            .set({
+              availability: nextAvailability,
+              operationalStatus: nextOpStatus,
+              currentEmergencyId:
+                nextOpStatus === "AVAILABLE" ? null : asg.emergencyId,
+            })
+            .where(eq(rescueTeams.id, asg.teamId))
+            .returning();
+          updatedTeam = tUpd;
+        }
+
+        if (
+          asg.volunteerId &&
+          (parsed.data.status === "RESCUE_COMPLETED" ||
+            parsed.data.status === "CANCELLED")
+        ) {
+          await tx
+            .update(volunteers)
+            .set({ availability: "available" })
+            .where(eq(volunteers.id, asg.volunteerId));
+        }
+
+        // Sync emergency status cleanly across ALL active teams
+        const [emergency] = await tx
+          .select()
+          .from(emergencyRequests)
+          .where(eq(emergencyRequests.id, asg.emergencyId));
+
+        let updatedEmergency = emergency;
+        if (emergency) {
+          const activeAsgs = await tx
+            .select()
+            .from(assignments)
+            .where(
+              and(
+                eq(assignments.emergencyId, emergency.id),
+                ne(assignments.status, "CANCELLED")
+              )
+            );
+          const allDone =
+            activeAsgs.length > 0 &&
+            activeAsgs.every(
+              (a) =>
+                a.status === "RESCUE_COMPLETED" || a.status === "RETURNING"
+            );
+
+          let nextEmgStatus = emergency.status;
+          if (parsed.data.status === "DISPATCHED" && (emergency.status === "TEAM_ASSIGNED" || emergency.status === "REPORTED")) {
+            nextEmgStatus = "TEAM_DISPATCHED";
+          } else if (parsed.data.status === "ARRIVED" && ["TEAM_ASSIGNED", "TEAM_DISPATCHED"].includes(emergency.status)) {
+            nextEmgStatus = "TEAM_ARRIVED";
+          } else if (parsed.data.status === "RESCUE_IN_PROGRESS" && ["TEAM_ASSIGNED", "TEAM_DISPATCHED", "TEAM_ARRIVED"].includes(emergency.status)) {
+            nextEmgStatus = "RESCUE_IN_PROGRESS";
+          } else if (parsed.data.status === "RESCUE_COMPLETED" && allDone) {
+            nextEmgStatus = "RESCUE_COMPLETED";
           }
-          if (asg.volunteerId) {
-            await db
-              .update(volunteers)
-              .set({ availability: "available" })
-              .where(eq(volunteers.id, asg.volunteerId));
+
+          if (nextEmgStatus !== emergency.status) {
+            const [eUpd] = await tx
+              .update(emergencyRequests)
+              .set({ status: nextEmgStatus, updatedAt: new Date() })
+              .where(eq(emergencyRequests.id, emergency.id))
+              .returning();
+            updatedEmergency = eUpd;
+
+            await tx.insert(emergencyStatusHistory).values({
+              emergencyId: emergency.id,
+              previousStatus: emergency.status,
+              newStatus: nextEmgStatus,
+              changedBy: req.user!.id,
+              reason: `Assignment #${id} moved to ${parsed.data.status}`,
+              isAdminOverride: false,
+            });
+
+            await insertNotificationSafe(tx, {
+              userId: emergency.userId,
+              emergencyId: emergency.id,
+              message: `Rescue team updated ${emergency.emergencyCode}: ${parsed.data.status} (Emergency: ${nextEmgStatus}).`,
+              type: "status_update",
+              dedupeKey: `asg-${id}-emg-${nextEmgStatus}`,
+            });
           }
         }
 
-        if (nextEmgStatus !== emergency.status) {
-          await db
-            .update(emergencyRequests)
-            .set({ status: nextEmgStatus, updatedAt: new Date() })
-            .where(eq(emergencyRequests.id, emergency.id));
-
-          await db.insert(notifications).values({
-            userId: emergency.userId,
-            emergencyId: emergency.id,
-            message: `Rescue team updated ${emergency.emergencyCode}: ${parsed.data.status} (Status: ${nextEmgStatus}).`,
-            type: "status_update",
-            isRead: false,
-          });
-        }
-      }
-
-      broadcastEvent("emergency:updated", {
-        emergencyId: asg.emergencyId,
-        assignment: updated,
+        return { updated, updatedTeam, updatedEmergency, previousEmergencyStatus: emergency?.status };
       });
 
-      return res.json({ assignment: updated });
+      if (txOut.updatedTeam) {
+        broadcastEvent(WS_EVENTS.TEAM_STATUS_UPDATED, {
+          team: txOut.updatedTeam,
+          emergencyId: txOut.updated.emergencyId,
+        });
+      }
+
+      if (
+        txOut.updatedEmergency &&
+        txOut.updatedEmergency.status !== txOut.previousEmergencyStatus
+      ) {
+        const publicEmg = sanitizeEmergencyForPublic(txOut.updatedEmergency);
+        broadcastEvent(WS_EVENTS.EMERGENCY_STATUS_UPDATED, {
+          emergencyId: publicEmg.id,
+          emergency: publicEmg,
+          newStatus: publicEmg.status,
+        });
+        if (publicEmg.status === "RESCUE_COMPLETED") {
+          broadcastEvent(WS_EVENTS.RESCUE_COMPLETED, { emergency: publicEmg });
+        }
+      }
+
+      return res.json({ assignment: txOut.updated });
     } catch (err) {
+      if (err instanceof HttpError) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
       console.error("[ASSIGNMENT STATUS ERROR]", err);
       return res
         .status(500)
@@ -674,7 +942,7 @@ router.post(
 );
 
 // Consolidated Live Rescue Map payload
-router.get("/map/data", optionalAuth, async (_req, res) => {
+router.get("/map/data", optionalAuth, async (req, res) => {
   try {
     const db = await getDb();
     const [emgs, teams, allShelters, allResources, allAssignments, vols] =
@@ -706,12 +974,18 @@ router.get("/map/data", optionalAuth, async (_req, res) => {
           .innerJoin(users, eq(volunteers.userId, users.id)),
       ]);
 
+    const isAdmin = req.user?.role === "admin";
     const teamMap = new Map(teams.map((t) => [t.id, t]));
-    const asgMap = new Map<number, string>();
+    const emgMap = new Map(emgs.map((e) => [e.id, e]));
+    const asgMap = new Map<number, string[]>();
     for (const a of allAssignments) {
-      if (!asgMap.has(a.emergencyId) && a.teamId) {
+      if (a.status !== "CANCELLED" && a.teamId) {
         const t = teamMap.get(a.teamId);
-        if (t) asgMap.set(a.emergencyId, t.teamName);
+        if (t) {
+          const list = asgMap.get(a.emergencyId) || [];
+          if (!list.includes(t.teamName)) list.push(t.teamName);
+          asgMap.set(a.emergencyId, list);
+        }
       }
     }
 
@@ -721,10 +995,22 @@ router.get("/map/data", optionalAuth, async (_req, res) => {
 
     return res.json({
       emergencies: emgs.map((e) => ({
-        ...e,
-        assignedTeamName: asgMap.get(e.id) || null,
+        ...sanitizeEmergencyForPublic(e),
+        contactInfo: isAdmin || (req.user && e.userId === req.user.id) ? e.contactInfo : "",
+        assignedTeamName: (asgMap.get(e.id) || [])[0] || null,
+        assignedTeamNames: asgMap.get(e.id) || [],
       })),
-      rescueTeams: teams,
+      rescueTeams: teams.map((t) => {
+        const curEmg = t.currentEmergencyId
+          ? emgMap.get(t.currentEmergencyId)
+          : null;
+        return {
+          ...t,
+          contact: isAdmin ? t.contact : "",
+          assignedEmergencyCode: curEmg?.emergencyCode || null,
+          assignedEmergencyProgressPct: curEmg?.rescueProgressPct ?? null,
+        };
+      }),
       volunteers: consentedVolunteers,
       shelters: allShelters,
       resources: allResources.filter(

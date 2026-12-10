@@ -13,12 +13,20 @@ import {
   type RescueTeam,
   type NotificationItem,
 } from "@/lib/api";
+import { WS_EVENTS } from "@shared/constants";
 
 export interface ToastMessage {
   id: string;
   title: string;
   description?: string;
   variant?: "info" | "success" | "warning" | "error";
+}
+
+export interface WsEventEnvelope {
+  eventId?: string;
+  type: string;
+  payload: any;
+  timestamp: string;
 }
 
 interface AuthContextValue {
@@ -30,9 +38,12 @@ interface AuthContextValue {
   unreadCount: number;
   wsConnected: boolean;
   lastRealtimeTick: number;
+  lastWsEvent: WsEventEnvelope | null;
   toasts: ToastMessage[];
   addToast: (toast: Omit<ToastMessage, "id">) => void;
   removeToast: (id: string) => void;
+  subscribeEmergency: (emergencyId: number) => void;
+  unsubscribeEmergency: (emergencyId: number) => void;
   refreshAuth: () => Promise<void>;
   refreshNotifications: () => Promise<void>;
   markAllRead: () => Promise<void>;
@@ -42,6 +53,20 @@ interface AuthContextValue {
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+
+const TRACKED_WS_EVENTS = new Set<string>([
+  "emergency:created",
+  "emergency:updated",
+  "assignment:created",
+  "team:updated",
+  WS_EVENTS.RESCUE_PROGRESS_UPDATED,
+  WS_EVENTS.TEAM_STATUS_UPDATED,
+  WS_EVENTS.EMERGENCY_STATUS_UPDATED,
+  WS_EVENTS.TEAM_LOCATION_UPDATED,
+  WS_EVENTS.TEAM_ASSIGNED,
+  WS_EVENTS.RESCUE_COMPLETED,
+  WS_EVENTS.INCIDENT_CLOSED,
+]);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
@@ -54,8 +79,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [unreadCount, setUnreadCount] = useState(0);
   const [wsConnected, setWsConnected] = useState(false);
   const [lastRealtimeTick, setLastRealtimeTick] = useState(Date.now());
+  const [lastWsEvent, setLastWsEvent] = useState<WsEventEnvelope | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
   const wsRef = useRef<WebSocket | null>(null);
+  const userRef = useRef<User | null>(null);
+  const seenEventIdsRef = useRef<Set<string>>(new Set());
+  const pendingSubsRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
 
   const removeToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -73,6 +107,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refreshNotifications = useCallback(async () => {
+    if (!userRef.current) return;
     try {
       const data = await apiFetch<{
         notifications: NotificationItem[];
@@ -92,11 +127,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         volunteerProfile: VolunteerProfile | null;
         rescueTeamProfile: RescueTeam | null;
       }>("/api/auth/me");
+      userRef.current = data.user;
       setUser(data.user);
       setVolunteerProfile(data.volunteerProfile);
       setRescueTeamProfile(data.rescueTeamProfile);
       await refreshNotifications();
     } catch {
+      userRef.current = null;
       setUser(null);
       setVolunteerProfile(null);
       setRescueTeamProfile(null);
@@ -111,7 +148,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     refreshAuth();
   }, [refreshAuth]);
 
-  // WebSocket real-time updates + 15s polling fallback when disconnected
+  const subscribeEmergency = useCallback((emergencyId: number) => {
+    pendingSubsRef.current.add(emergencyId);
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({ type: "subscribe_emergency", emergencyId })
+      );
+    }
+  }, []);
+
+  const unsubscribeEmergency = useCallback((emergencyId: number) => {
+    pendingSubsRef.current.delete(emergencyId);
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({ type: "unsubscribe_emergency", emergencyId })
+      );
+    }
+  }, []);
+
+  // Persistent WebSocket real-time connection + reconnect fresh DB sync + 15s polling fallback
   useEffect(() => {
     let closed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -125,22 +180,43 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       ws.onopen = () => {
         setWsConnected(true);
+        // Resubscribe to any active emergency rooms
+        for (const emgId of pendingSubsRef.current) {
+          ws.send(
+            JSON.stringify({ type: "subscribe_emergency", emergencyId: emgId })
+          );
+        }
+        // Fetch fresh DB state after (re)connecting
+        setLastRealtimeTick(Date.now());
+        if (userRef.current) {
+          refreshNotifications();
+        }
       };
 
       ws.onmessage = (event) => {
         try {
-          const msg = JSON.parse(event.data);
-          if (
-            msg.type === "emergency:created" ||
-            msg.type === "emergency:updated" ||
-            msg.type === "assignment:created" ||
-            msg.type === "team:updated"
-          ) {
+          const msg = JSON.parse(event.data) as WsEventEnvelope;
+
+          // Deduplicate event processing by eventId
+          if (msg.eventId) {
+            if (seenEventIdsRef.current.has(msg.eventId)) return;
+            seenEventIdsRef.current.add(msg.eventId);
+            if (seenEventIdsRef.current.size > 200) {
+              const first = seenEventIdsRef.current.values().next().value;
+              if (first) seenEventIdsRef.current.delete(first);
+            }
+          }
+
+          if (TRACKED_WS_EVENTS.has(msg.type)) {
+            setLastWsEvent(msg);
             setLastRealtimeTick(Date.now());
-            if (user) {
+            if (userRef.current) {
               refreshNotifications();
             }
-            if (msg.type === "emergency:created" && user?.role === "admin") {
+            if (
+              msg.type === "emergency:created" &&
+              userRef.current?.role === "admin"
+            ) {
               const emg = msg.payload?.emergency;
               addToast({
                 title: `New ${emg?.priority || ""} SOS Alert`,
@@ -157,7 +233,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       ws.onclose = () => {
         setWsConnected(false);
         if (!closed) {
-          reconnectTimer = setTimeout(connect, 5000);
+          reconnectTimer = setTimeout(connect, 4000);
         }
       };
 
@@ -171,7 +247,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const pollInterval = setInterval(() => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
         setLastRealtimeTick(Date.now());
-        if (user) refreshNotifications();
+        if (userRef.current) refreshNotifications();
       }
     }, 15000);
 
@@ -181,7 +257,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       clearInterval(pollInterval);
       wsRef.current?.close();
     };
-  }, [user, refreshNotifications, addToast]);
+  }, [refreshNotifications, addToast]);
 
   const login = async (email: string, password: string) => {
     const data = await apiFetch<{ user: User }>("/api/auth/login", {
@@ -189,6 +265,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       body: JSON.stringify({ email, password }),
     });
     await refreshAuth();
+    // Reconnect WS so socket picks up new auth cookie
+    wsRef.current?.close();
     return data.user;
   };
 
@@ -198,16 +276,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       body: JSON.stringify(payload),
     });
     await refreshAuth();
+    wsRef.current?.close();
     return data.user;
   };
 
   const logout = async () => {
     await apiFetch("/api/auth/logout", { method: "POST" });
+    userRef.current = null;
     setUser(null);
     setVolunteerProfile(null);
     setRescueTeamProfile(null);
     setNotifications([]);
     setUnreadCount(0);
+    wsRef.current?.close();
   };
 
   const markAllRead = async () => {
@@ -226,9 +307,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         unreadCount,
         wsConnected,
         lastRealtimeTick,
+        lastWsEvent,
         toasts,
         addToast,
         removeToast,
+        subscribeEmergency,
+        unsubscribeEmergency,
         refreshAuth,
         refreshNotifications,
         markAllRead,
